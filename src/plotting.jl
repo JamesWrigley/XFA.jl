@@ -1163,12 +1163,97 @@ function roi_corners(roi::LinearROI)
     end
 end
 
+# Pixel-space bounding box (min, max) of the plot-space corners of an ROI.
+function roi_pixel_rect(x1, y1, x2, y2)
+    p1 = ImPlot.PlotToPixels(x1, y1)
+    p2 = ImPlot.PlotToPixels(x2, y2)
+    ImVec2(min(p1.x, p2.x), min(p1.y, p2.y)), ImVec2(max(p1.x, p2.x), max(p1.y, p2.y))
+end
+
+# (centre, radius) of the circular move handle of an ROI with pixel bounds
+# (pmin, pmax), kept grabbable on small ROIs but never past their edges.
+function roi_center_handle(pmin, pmax)
+    side = min(pmax.x - pmin.x, pmax.y - pmin.y)
+    ImVec2((pmin.x + pmax.x) / 2, (pmin.y + pmax.y) / 2), min(max(side * 3 / 40, 15), side / 2)
+end
+
+function draw_roi_center_handle(pmin, pmax, col)
+    center, radius = roi_center_handle(pmin, pmax)
+    draw_list = ImPlot.GetPlotDrawList()
+    ImPlot.PushPlotClipRect()
+    ig.AddCircleFilled(draw_list, center, radius, ig.GetColorU32(ImVec4(col.x, col.y, col.z, col.w / 4)))
+    ig.AddCircle(draw_list, center, radius, ig.GetColorU32(col))
+    ImPlot.PopPlotClipRect()
+end
+
+# Returns (dx, dy) in plot coordinates for an ROI's centre handle, setting
+# `held` while it's dragged. It takes the active ID on click instead of claiming
+# hover like a button, which would unhover the plot and stop scroll-zooming.
+function drag_roi_center(id, pmin, pmax, held)
+    button_id = ig.GetID(id)
+    ig.igKeepAliveID(button_id)
+    center, radius = roi_center_handle(pmin, pmax)
+    mouse = ig.GetMousePos()
+    hovered = ImPlot.IsPlotHovered() && hypot(mouse.x - center.x, mouse.y - center.y) <= radius
+    if hovered && ig.IsMouseClicked(ig.ImGuiMouseButton_Left)
+        ig.igSetActiveID(button_id, ig.igGetCurrentWindow())
+    end
+    active = ig.igGetActiveID() == button_id
+    if active && !ig.IsMouseDown(ig.ImGuiMouseButton_Left)
+        ig.igClearActiveID()
+        active = false
+    end
+    if hovered || active
+        ig.SetMouseCursor(ig.ImGuiMouseCursor_ResizeAll)
+    end
+    # The raw delta, since IsMouseDragging() drops movement under its threshold
+    if active
+        held[] = true
+        delta = unsafe_load(ig.GetIO().MouseDelta)
+        prev = ImPlot.PixelsToPlot(ImVec2(mouse.x - delta.x, mouse.y - delta.y))
+        current = ImPlot.PixelsToPlot(mouse)
+        (current.x - prev.x, current.y - prev.y)
+    else
+        (0.0, 0.0)
+    end
+end
+
 # Draw the drag handles for an ROI in colour `col`, setting `held` while any of
 # them is being dragged. Returns the updated ROI, or nothing if it didn't move.
+# DragRect is drawn transparent since it always shades its interior.
 function drag_roi(roi::RectROI, view_id, param_name, col, held)
     x1, y1, x2, y2 = map(v -> Ref(Cdouble(v)), roi_corners(roi))
-    id = int32_hash(view_id, param_name)
-    if ImPlot.DragRect(id, x1, y1, x2, y2, col, 0, C_NULL, C_NULL, held)
+    hovered = Ref(false)
+    moved = ImPlot.DragRect(int32_hash(view_id, param_name), x1, y1, x2, y2,
+                            ImVec4(0, 0, 0, 0), 0, C_NULL, hovered, held)
+
+    pmin, pmax = roi_pixel_rect(x1[], y1[], x2[], y2[])
+    dx, dy = drag_roi_center(int32_hash(view_id, param_name * ".center"), pmin, pmax, held)
+    if dx != 0 || dy != 0
+        x1[] += dx
+        x2[] += dx
+        y1[] += dy
+        y2[] += dy
+        pmin, pmax = roi_pixel_rect(x1[], y1[], x2[], y2[])
+        moved = true
+    end
+
+    draw_list = ImPlot.GetPlotDrawList()
+    col32 = ig.GetColorU32(col)
+    ImPlot.PushPlotClipRect()
+    ig.AddRect(draw_list, pmin, pmax, col32)
+    # Corner handles, as ImPlot draws them
+    if hovered[] || moved
+        for p in (pmin, pmax, ImVec2(pmin.x, pmax.y), ImVec2(pmax.x, pmin.y))
+            ig.AddCircleFilled(draw_list, p, 4, col32)
+        end
+    end
+    ImPlot.PopPlotClipRect()
+    if hovered[] || held[]
+        draw_roi_center_handle(pmin, pmax, col)
+    end
+
+    if moved
         xlo, xhi = minmax(x1[], x2[])
         ylo, yhi = minmax(y1[], y2[])
         RectROI(xlo, ylo, xhi - xlo, yhi - ylo)
@@ -1177,58 +1262,40 @@ function drag_roi(roi::RectROI, view_id, param_name, col, held)
     end
 end
 
-# Like matplotlib's axvspan/axhspan: a shaded band spanning the plot with a
-# draggable line on each edge and a point in the centre that moves the whole
-# band. NoFit keeps the handles from stretching an auto-fitted axis.
+# Like matplotlib's axvspan/axhspan: a band spanning the plot with a draggable
+# line on each edge, which can be dragged along its axis by its centre handle.
+# NoFit keeps the handles from stretching an auto-fitted axis.
 function drag_roi(roi::LinearROI, view_id, param_name, col, held)
     x1, y1, x2, y2 = roi_corners(roi)
-    p1 = ImPlot.PlotToPixels(x1, y1)
-    p2 = ImPlot.PlotToPixels(x2, y2)
-    fill_col = ig.GetColorU32(ImVec4(col.x, col.y, col.z, col.w / 4))
-    ImPlot.PushPlotClipRect()
-    ig.AddRectFilled(ImPlot.GetPlotDrawList(),
-                     ImVec2(min(p1.x, p2.x), min(p1.y, p2.y)),
-                     ImVec2(max(p1.x, p2.x), max(p1.y, p2.y)), fill_col)
-    ImPlot.PopPlotClipRect()
-
     drag_line = roi.axis == :x ? ImPlot.DragLineX : ImPlot.DragLineY
     lo = Ref(Cdouble(roi.start))
     hi = Ref(Cdouble(roi.start + roi.length))
+    hovered_lo = Ref(false)
+    hovered_hi = Ref(false)
     held_hi = Ref(false)
     flags = ImPlot.ImPlotDragToolFlags_NoFit
-    moved_lo = drag_line(int32_hash(view_id, param_name), lo, col, 1, flags, C_NULL, C_NULL, held)
-    moved_hi = drag_line(int32_hash(view_id, param_name * ".hi"), hi, col, 1, flags, C_NULL, C_NULL, held_hi)
+    moved_lo = drag_line(int32_hash(view_id, param_name), lo, col, 1, flags, C_NULL, hovered_lo, held)
+    moved_hi = drag_line(int32_hash(view_id, param_name * ".hi"), hi, col, 1, flags, C_NULL, hovered_hi, held_hi)
 
-    # Centre handle, like ImPlot's DragPoint but following the mouse only along
-    # the ROI's axis so the band can't be dragged sideways.
-    cx = (x1 + x2) / 2
-    cy = (y1 + y2) / 2
-    center = ImPlot.PlotToPixels(cx, cy)
-    grab = 4
-    center_id = ig.GetID(int32_hash(view_id, param_name * ".center"))
-    ig.igKeepAliveID(center_id)
-    bb = ig.ImRect(ImVec2(center.x - grab, center.y - grab), ImVec2(center.x + grab, center.y + grab))
-    hovered_center = Ref(false)
-    held_center = Ref(false)
-    ig.igButtonBehavior(bb, center_id, hovered_center, held_center, 0)
-    if hovered_center[] || held_center[]
-        ig.SetMouseCursor(ig.ImGuiMouseCursor_Hand)
-    end
-    moved_center = held_center[] && ig.IsMouseDragging(ig.ImGuiMouseButton_Left)
+    band(a, b) = roi.axis == :x ? roi_pixel_rect(a, y1, b, y2) : roi_pixel_rect(x1, a, x2, b)
+    pmin, pmax = band(lo[], hi[])
+    hovered_band = ImPlot.IsPlotHovered() && ig.IsMouseHoveringRect(pmin, pmax)
+    dx, dy = drag_roi_center(int32_hash(view_id, param_name * ".center"), pmin, pmax, held)
+    shift = roi.axis == :x ? dx : dy
+    moved_center = shift != 0
     if moved_center
-        mouse = ImPlot.GetPlotMousePos()
-        shift = roi.axis == :x ? mouse.x - cx : mouse.y - cy
         lo[] += shift
         hi[] += shift
-        center = roi.axis == :x ? ImPlot.PlotToPixels(mouse.x, cy) : ImPlot.PlotToPixels(cx, mouse.y)
+        pmin, pmax = band(lo[], hi[])
     end
-    ImPlot.PushPlotClipRect()
-    ig.AddCircleFilled(ImPlot.GetPlotDrawList(), center, grab, ig.GetColorU32(col))
-    ImPlot.PopPlotClipRect()
-
-    if held_hi[] || held_center[]
+    if held_hi[]
         held[] = true
     end
+
+    if hovered_lo[] || hovered_hi[] || hovered_band || held[]
+        draw_roi_center_handle(pmin, pmax, col)
+    end
+
     if moved_lo || moved_hi || moved_center
         a, b = minmax(lo[], hi[])
         LinearROI(a, b - a; axis=roi.axis)
