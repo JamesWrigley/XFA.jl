@@ -994,6 +994,8 @@ end
 
     # Each undocked viewport's (Pos, Size) at the last sync_viewport_geometry() check
     viewport_geometry::Dict{ig.ImGuiID, Tuple{ImVec2, ImVec2}} = Dict{ig.ImGuiID, Tuple{ImVec2, ImVec2}}()
+    # Each undocked viewport's (Pos, Size, last frame seen), for log_viewport_changes()
+    logged_viewports::Dict{ig.ImGuiID, Tuple{ImVec2, ImVec2, Cint}} = Dict{ig.ImGuiID, Tuple{ImVec2, ImVec2, Cint}}()
 
     # Showing external tool windows
     show_imgui_demo::Bool = false

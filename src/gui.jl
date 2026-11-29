@@ -2596,6 +2596,9 @@ function sync_viewport_geometry(last_geometry::Dict{ig.ImGuiID, Tuple{ImVec2, Im
         # The backend truncates when it sets the geometry
         moved = trunc(Cint, pos.x) != x[] || trunc(Cint, pos.y) != y[]
         resized = trunc(Cint, size.x) != w[] || trunc(Cint, size.y) != h[]
+        if unchanged && (moved || resized)
+            @info "Adopting real viewport geometry" id xid=x11_window(handle) imgui_pos=pos imgui_size=size real_pos=(x[], y[]) real_size=(w[], h[])
+        end
         if unchanged && moved
             pos = ImVec2(x[], y[])
             unsafe_store!(viewport.Pos, pos)
@@ -2607,6 +2610,48 @@ function sync_viewport_geometry(last_geometry::Dict{ig.ImGuiID, Tuple{ImVec2, Im
             unsafe_store!(viewport.PlatformRequestResize, true)
         end
         last_geometry[id] = (pos, size)
+    end
+end
+
+# The X window ID of a GLFW window, to match log lines against X tools
+function x11_window(handle::Ptr{Cvoid})
+    if Sys.islinux()
+        string(@ccall(GLFW.libglfw.glfwGetX11Window(handle::Ptr{Cvoid})::Culong); base=16)
+    else
+        ""
+    end
+end
+
+# Logs undocked viewports being created and destroyed, and ImGui changing their
+# geometry outside of mouse drags, to debug windows jumping around.
+function log_viewport_changes(logged::Dict{ig.ImGuiID, Tuple{ImVec2, ImVec2, Cint}})
+    frame = ig.GetFrameCount()
+    viewports = unsafe_load(ig.GetPlatformIO().Viewports)
+    for i in 2:viewports.Size
+        viewport = unsafe_load(viewports.Data, i)
+        if !unsafe_load(viewport.PlatformWindowCreated)
+            continue
+        end
+
+        id = unsafe_load(viewport.ID)
+        pos = unsafe_load(viewport.Pos)
+        size = unsafe_load(viewport.Size)
+        if !haskey(logged, id)
+            @info "Viewport created" id xid=x11_window(unsafe_load(viewport.PlatformHandle)) pos size
+        else
+            old_pos, old_size, _ = logged[id]
+            if (old_pos != pos || old_size != size) && !ig.IsAnyMouseDown()
+                @info "Viewport geometry changed" id xid=x11_window(unsafe_load(viewport.PlatformHandle)) old_pos old_size pos size
+            end
+        end
+        logged[id] = (pos, size, frame)
+    end
+
+    filter!(logged) do (id, (_, _, last_frame))
+        if last_frame != frame
+            @info "Viewport destroyed" id
+        end
+        last_frame == frame
     end
 end
 
@@ -2747,6 +2792,7 @@ function main(; test_engine=nothing, fps_limit=nothing, memory_log=false)
         # The GLFW backend rebuilds the monitor list in every NewFrame(), so
         # this has to be reapplied every frame.
         fix_monitor_work_areas()
+        log_viewport_changes(gui_state.logged_viewports)
         sync_viewport_geometry(gui_state.viewport_geometry)
 
         if !isnothing(gui_state.render_error)
