@@ -236,7 +236,7 @@ function draw_main_menubar()
     client = state[].client
 
     if ig.BeginMenuBar()
-        if ig.BeginMenu("Tools")
+        if ig.BeginMenu("Developer tools")
             can_revise = length(Revise.revision_queue) > 0
             if ig.MenuItem(can_revise ? "Revise*" : "Revise", C_NULL, false, can_revise)
                 revise()
