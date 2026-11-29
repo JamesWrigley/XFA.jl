@@ -748,7 +748,7 @@ function bin_sample!(accu::BinnedSequence{0, D}, data, i) where {D}
 end
 
 # Walk updated_variables for `names` and append the values of any tid present
-# in the scalar_tids of all `stores`. Routes through accu if active. Returns
+# in the scalar_history of all `stores`. Routes through accu if active. Returns
 # true if anything was appended.
 function ingest_scalar!(m::VariableTrainmatcher, stores, updated_variables, names)
     if !any(name -> haskey(updated_variables, name), names)
@@ -758,7 +758,7 @@ function ingest_scalar!(m::VariableTrainmatcher, stores, updated_variables, name
 
     appended = false
     for tid in new_tids
-        indices = [findfirst(==(tid), store.scalar_tids) for store in stores]
+        indices = [findfirst(entry -> first(entry) == tid, store.scalar_history) for store in stores]
         if any(isnothing, indices)
             continue
         end
@@ -1617,6 +1617,53 @@ function field_values(name, store, field)
     end
 end
 
+# Whether the x field is a scalar history's train IDs, which a time axis replaces
+swaps_train_ids(store, field) = field == "trainId" && store.data isa CircularBuffer
+
+# Whether the view can show a time axis: its first layer is a scalar history
+# against train IDs, and the latest train has a timestamp.
+function has_time_axis(view::SpecView)
+    if isempty(view.layers) || isnothing(view.layers[1].spec.x)
+        return false
+    end
+    spec = view.layers[1].spec
+    store = view_store(view, spec.data)
+    return !isnothing(store) && isempty(spec.lookups) && swaps_train_ids(store, spec.x.field) &&
+           !isempty(store.scalar_timestamps_cache) && !isnan(last(store.scalar_timestamps_cache))
+end
+
+# Use the global time axis if the view can show it, picking the time-ago unit
+# from the oldest timestamp.
+function update_time_axis!(view::SpecView)
+    view.time_axis = has_time_axis(view) ? state[].time_axis : TimeAxis_TrainId
+    if view.time_axis == TimeAxis_TimeAgo
+        store = view_store(view, view.layers[1].spec.data)
+        age = time() - nanminimum(store.scalar_timestamps_cache)
+        view.time_ago_unit = if age < 120
+            (1.0, "s")
+        elseif age < 2 * 3600
+            (60.0, "min")
+        elseif age < 2 * 86400
+            (3600.0, "h")
+        else
+            (86400.0, "days")
+        end
+    end
+end
+
+# A layer's x values, with train IDs replaced by timestamps (or ages) on a
+# time axis.
+function x_values(view::SpecView, name, store, field)
+    if view.time_axis == TimeAxis_TrainId || !swaps_train_ids(store, field)
+        field_values(name, store, field)
+    elseif view.time_axis == TimeAxis_TimeAgo
+        ages = resize!(store.scalar_time_ago_cache, length(store.scalar_timestamps_cache))
+        ages .= (store.scalar_timestamps_cache .- time()) ./ first(view.time_ago_unit)
+    else
+        store.scalar_timestamps_cache
+    end
+end
+
 # The coordinates along a dim: the variable's explicit axis (`x_axis` runs along
 # a matrix's columns), else a DimArray's lookup, else the index range.
 function dim_values(store, dim)
@@ -1946,7 +1993,7 @@ function layer_frames!(frames, view::SpecView, layer::ViewLayer, updated_variabl
     elseif !(store.data isa AbstractVector)
         throw(SpecError("$(name): only a rect or a color channel can draw $(ndims(store.data))D data"))
     else
-        xs = field_values(name, store, spec.x.field)
+        xs = x_values(view, name, store, spec.x.field)
         ys = field_values(name, store, spec.y.field)
         if length(xs) != length(ys)
             push!(frames, Empty("$(name): x has $(length(xs)) values but y has $(length(ys))"))
@@ -1998,7 +2045,7 @@ function layers_extent(view::SpecView, tid)
         if layer.spec.mark == Mark_Rule || isnothing(store) || store.data isa ArrayMetadata || store.trainId != tid
             continue
         end
-        lo, hi = extrema(field_values(name, store, layer.spec.x.field))
+        lo, hi = extrema(x_values(view, name, store, layer.spec.x.field))
         xmin = min(xmin, Float64(lo))
         xmax = max(xmax, Float64(hi))
     end
@@ -2276,6 +2323,7 @@ function prepare!(view::SpecView, plot::Plot, updated_variables)
         message = refresh_spec!(view, plot, view.source)
         if isnothing(message)
             updated = sync_arrays!(view, state[].client.variable_data, updated_variables)
+            update_time_axis!(view)
             frames = PlotType[]
             for layer in view.layers
                 layer_frames!(frames, view, layer, updated)
@@ -2591,14 +2639,29 @@ function draw_plot_contents(plot::Plot, updated_variables)
         plot_flags = (!isnothing(img) && img.fixed_aspect[]) ?
                      ImPlot.ImPlotFlags_Equal : ImPlot.ImPlotFlags_None
 
+        # The time scale formats its labels in local time or UTC
+        ImPlot.GetStyle().UseLocalTime = view.time_axis == TimeAxis_LocalTime
+
         if ImPlot.BeginPlot(plot.id, ImVec2(plot_width, plot_size.y), plot_flags)
             try
-                ImPlot.SetupAxis(ImPlot.ImAxis_X1, axis_label(view, view.spec.xlabel, :x))
+                x_label = if view.time_axis == TimeAxis_LocalTime
+                    "Time"
+                elseif view.time_axis == TimeAxis_UTC
+                    "Time (UTC)"
+                elseif view.time_axis == TimeAxis_TimeAgo
+                    "Time ago ($(last(view.time_ago_unit)))"
+                else
+                    axis_label(view, view.spec.xlabel, :x)
+                end
+                ImPlot.SetupAxis(ImPlot.ImAxis_X1, x_label)
                 ImPlot.SetupAxis(ImPlot.ImAxis_Y1, axis_label(view, view.spec.ylabel, :y))
                 ImPlot.SetupAxisFormat(ImPlot.ImAxis_X1, "%.9g")
                 ImPlot.SetupAxisFormat(ImPlot.ImAxis_Y1, "%.9g")
                 if !has_image
                     apply_log_scales(plot)
+                end
+                if view.time_axis in (TimeAxis_LocalTime, TimeAxis_UTC)
+                    ImPlot.SetupAxisScale(ImPlot.ImAxis_X1, ImPlot.ImPlotScale_Time)
                 end
                 for f in frames
                     if !(f isa Empty)

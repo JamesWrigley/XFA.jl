@@ -320,6 +320,7 @@ HRule(; variable::AbstractString="", subvariable::Union{AbstractString, Nothing}
     # Keys of the records the output's owner holds, see `get_record`
     records::Vector{String} = String[]
     save_mode::SaveMode = SaveMode_PerTrain
+    timestamp::Float64 = NaN
 end
 
 VariableData(data; kwargs...) = VariableData(; data, kwargs...)
@@ -331,13 +332,14 @@ VariableData(tid, name, data, subvariables) = VariableData(; tid=Int(tid), name,
 VariableData(tid, name, data::T, fields...) where {T} = VariableData{T}(tid, name, data, fields...)
 
 # `update_rate` is a runtime metric, not part of value identity, so it's
-# excluded from equality and hashing.
+# excluded from equality and hashing. Fields compare with `isequal` so that
+# NaN timestamps are equal.
 function Base.:(==)(x::VariableData{T}, y::VariableData{T}) where {T}
     for f in fieldnames(VariableData)
         if f === :update_rate
             continue
         end
-        if getfield(x, f) != getfield(y, f)
+        if !isequal(getfield(x, f), getfield(y, f))
             return false
         end
     end

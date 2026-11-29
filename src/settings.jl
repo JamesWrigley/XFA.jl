@@ -36,7 +36,7 @@ end
 
 function save_settings(state::GuiState, updated_field=nothing)
     fields_to_save = (:address, :julia_module, :engine_environment, :engine_working_dir, :client_type_current_item,
-                      :font_percent)
+                      :font_percent, :time_axis)
     if !isnothing(updated_field) && updated_field ∉ fields_to_save
         return
     end
@@ -48,6 +48,7 @@ function save_settings(state::GuiState, updated_field=nothing)
         "engine_working_dir" => state.engine_working_dir,
         "client_type" => state.client_type_current_item,
         "font_percent" => state.font_percent,
+        "time_axis" => string(state.time_axis),
     ))
 end
 

@@ -323,7 +323,7 @@ end
                     write(path, """
                     @Input function input(::Context.MockInput, output)
                         for tid in 1:1000
-                            put!(output, (tid, Dict("motor" => Dict("pos" => tid))))
+                            put!(output, (tid, nothing, Dict("motor" => Dict("pos" => tid))))
                         end
                     end
                     x = Context.MockInput()
@@ -381,9 +381,9 @@ end
             end
 
             @Input function input(::Context.MockInput, output)
-                put!(output, (1, Dict("CTRL" => Dict("target.value" => "motor", "target.timestamp.tid" => 1))))
+                put!(output, (1, nothing, Dict("CTRL" => Dict("target.value" => "motor", "target.timestamp.tid" => 1))))
                 for tid in 2:1_000_000
-                    put!(output, (tid, Dict("motor" => Dict("pos" => tid))))
+                    put!(output, (tid, nothing, Dict("motor" => Dict("pos" => tid))))
                     sleep(0.001)
                 end
             end
@@ -424,7 +424,7 @@ end
             write(path, raw"""
             @Input function input(::Context.MockInput, output)
                 for tid in 1:1_000_000
-                    put!(output, (tid, Dict()))
+                    put!(output, (tid, nothing, Dict()))
                     sleep(0.01)
                 end
             end
@@ -1678,16 +1678,17 @@ end
         webproxies = Dict("localhost" => XfaEngine.WebProxy("localhost:8484"))
         XfaEngine.current_engine_state = XfaEngine.EngineState(; webproxies)
 
-        # Simple example with two trains of data
-        put!(bridge_server, Dict("foo" => Dict("x" => 42.0)))
-        put!(bridge_server, Dict("foo" => Dict("x" => 40.0)))
+        # Simple example with two trains of data, whose timestamps are passed on
+        metadata(tid) = Dict("foo" => Dict("source" => "foo", "timestamp" => 100.0 + tid, "timestamp.tid" => tid))
+        put!(bridge_server, Dict("foo" => Dict("x" => 42.0)), metadata(0))
+        put!(bridge_server, Dict("foo" => Dict("x" => 40.0)), metadata(1))
         mock_webproxy(8484, port) do
             Context.run(ctx) do
                 @test timedwait(() -> isready(ctx.stream_output), 5) == :ok
-                @test take!(ctx.stream_output) == VariableData(0, "foo", 42.0)
+                @test take!(ctx.stream_output) == VariableData(; tid=0, name="foo", data=42.0, timestamp=100.0)
 
                 @test timedwait(() -> isready(ctx.stream_output), 5) == :ok
-                @test take!(ctx.stream_output) == VariableData(1, "foo", 40.0)
+                @test take!(ctx.stream_output) == VariableData(; tid=1, name="foo", data=40.0, timestamp=101.0)
             end
         end
         close(bridge_server)
@@ -1698,11 +1699,11 @@ end
         # We should be able to start the same context again
         bridge_server = KaraboBridgeServer("tcp://localhost:$(port)")
         KaraboBridge.startbridge(bridge_server)
-        put!(bridge_server, Dict("foo" => Dict("x" => 38.0)))
+        put!(bridge_server, Dict("foo" => Dict("x" => 38.0)), metadata(0))
         mock_webproxy(8484, port) do
             Context.run(ctx) do
                 @test timedwait(() -> isready(ctx.stream_output), 5) == :ok
-                @test take!(ctx.stream_output) == VariableData(0, "foo", 38.0)
+                @test take!(ctx.stream_output) == VariableData(; tid=0, name="foo", data=38.0, timestamp=100.0)
             end
         end
 
@@ -2049,7 +2050,7 @@ end
     ctx = Context.load_from_string("""
     @Input function input(::Context.MockInput, output)
         for tid in 1:3
-            put!(output, (tid, Dict("foo" => Dict("bar" => tid))))
+            put!(output, (tid, nothing, Dict("foo" => Dict("bar" => tid))))
         end
     end
     i = Context.MockInput()

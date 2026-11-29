@@ -371,10 +371,13 @@ function stream_bridge(bridge::KaraboInput, output)
     output_task = Threads.@spawn :samepool for msg in bridge_msgs
         data, metadata = msg
         tid = first(values(metadata))["timestamp.tid"]
+        # The trainmatcher stamps slow data with the time it matched it, so the
+        # earliest source time is the closest to the train's.
+        timestamp = minimum(meta -> Float64(meta["timestamp"]), values(metadata))
 
         # put!() may throw when the channel is closed
         try
-            put!(output, (tid, data))
+            put!(output, (tid, timestamp, data))
         catch
         end
     end

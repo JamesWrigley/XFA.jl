@@ -219,6 +219,7 @@ struct TrainStream
     monitored::Vector{Dependency}
     labels::Dict{String, Symbol}
     train_ids::Vector{Int}
+    timestamps::Dict{Int, Float64}
     pending::Base.Lockable{Dict{Int, Py}, ReentrantLock}
     last_values::Dict{String, Any}
     last_update_tids::Dict{String, Int}
@@ -239,7 +240,8 @@ function XfaContext.open_stream(dc::Py, deps::Vector{Dependency}, monitored::Vec
     if isempty(deps)
         train_ids = pyconvert(Vector{Int}, dc.train_ids)
         return TrainStream(nothing, nothing, deps, monitored, Dict{String, Symbol}(), train_ids,
-                           Base.Lockable(Dict{Int, Py}()), Dict{String, Any}(), Dict{String, Int}())
+                           train_timestamps(dc, train_ids), Base.Lockable(Dict{Int, Py}()),
+                           Dict{String, Any}(), Dict{String, Int}())
     end
 
     selection = dc.select(unique([(dep.source, dep.property) for dep in deps]); require_all=true)
@@ -250,10 +252,18 @@ function XfaContext.open_stream(dc::Py, deps::Vector{Dependency}, monitored::Vec
                                        reader_trains_per_chunk=trains_per_chunk,
                                        n_buffer_slots=buffer_slots)
     return TrainStream(streamer, iterator, deps, monitored, labels, train_ids,
-                       Base.Lockable(Dict{Int, Py}()), Dict{String, Any}(), Dict{String, Int}())
+                       train_timestamps(selection, train_ids), Base.Lockable(Dict{Int, Py}()),
+                       Dict{String, Any}(), Dict{String, Int}())
 end
 
-# Convert a train object to the `(tid, data)` the input emits. Files have no
+# Each train's timestamp in Unix seconds. Files before format 1.0 have NaT
+# (negative as an int64) instead, which is left out.
+function train_timestamps(dc::Py, train_ids)
+    ns = pyconvert(Vector{Int}, dc.train_timestamps().astype("int64"))
+    return Dict(tid => t / 1e9 for (tid, t) in zip(train_ids, ns) if t >= 0)
+end
+
+# Convert a train object to the `(tid, timestamp, data)` the input emits. Files have no
 # update tid for control properties, so the `<property>.timestamp.tid` stamp
 # `stream_input` checks is synthesized: bumped whenever the value changes.
 function train_data(stream::TrainStream, td)
@@ -274,10 +284,10 @@ function train_data(stream::TrainStream, td)
         data[dep.source][dep.property * ".timestamp.tid"] = stream.last_update_tids[dep.name]
     end
 
-    return tid, data
+    return tid, get(stream.timestamps, tid, nothing), data
 end
 
-# Push one `(tid, data)` per train into `channel` until the stream ends or the
+# Push one `(tid, timestamp, data)` per train into `channel` until the stream ends or the
 # channel is closed, at most `rate[]` trains per second (read per train, so it
 # can change live). The iterator's fd is only a (possibly spurious) wake-up
 # call, so after each one every ready train is drained.
@@ -290,7 +300,7 @@ function XfaContext.feed!(stream::TrainStream, channel, rate=Ref(Inf))
                 sleep(wait_time)
             end
             next = time() + 1 / rate[]
-            put!(channel, (tid, Dict{String, Dict{String, Any}}()))
+            put!(channel, (tid, get(stream.timestamps, tid, nothing), Dict{String, Dict{String, Any}}()))
         end
         return
     end
@@ -308,14 +318,14 @@ function XfaContext.feed!(stream::TrainStream, channel, rate=Ref(Inf))
                     break
                 end
 
-                tid, data = train_data(stream, td)
+                tid, timestamp, data = train_data(stream, td)
                 @lock stream.pending stream.pending[][tid] = td
                 wait_time = next - time()
                 if wait_time > 0
                     sleep(wait_time)
                 end
                 next = time() + 1 / rate[]
-                put!(channel, (tid, data))
+                put!(channel, (tid, timestamp, data))
             end
 
             if pyconvert(Bool, iterator.ended)

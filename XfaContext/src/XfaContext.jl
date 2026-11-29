@@ -810,20 +810,26 @@ end
 convert_python(x) = x
 convert_python(v::VariableData) = @set v.data = convert_python(v.data)
 
-function wrap_result(result, tid, name; subvariables=Dict{String, Any}(), update_rate=0.0)
+function wrap_result(result, tid, name; subvariables=Dict{String, Any}(), update_rate=0.0, timestamp=NaN)
     if result isa VariableData
         v = @set result.tid = tid
         v = @set v.name = name
         v = @set v.subvariables = subvariables
+        v = @set v.timestamp = timestamp
         if !isempty(v.plot_specs)
             v = @set v.plot_specs = [bind_variable(spec, name) for spec in v.plot_specs]
         end
         @set v.update_rate = update_rate
     elseif result isa Histogram1D
-        VariableData(result; tid, name, subvariables, update_rate)
+        VariableData(result; tid, name, subvariables, update_rate, timestamp)
     else
-        VariableData(; tid, name, data=result, subvariables, update_rate)
+        VariableData(; tid, name, data=result, subvariables, update_rate, timestamp)
     end
+end
+
+# The earliest timestamp among a train's upstream data, NaN if none has one
+function train_timestamp(matched_data)
+    foldl((t, vd) -> isnan(t) || vd.timestamp < t ? vd.timestamp : t, values(matched_data); init=NaN)
 end
 
 function putall!(channels, value)
@@ -832,6 +838,9 @@ function putall!(channels, value)
     end
 end
 
+# Inputs push `(tid, timestamp, data)` per train, where `timestamp` is the
+# train's time in Unix seconds (UTC) or `nothing` if the input doesn't know it.
+#
 # `monitors` holds (group name, group, deps) triples for the monitored
 # properties routed to this input. A property has changed when its
 # `<property>.timestamp.tid` stamp (the tid of its last upstream update)
@@ -843,7 +852,7 @@ function stream_input(ctx, name, channel, downstream_neighbours, rates, monitors
     last_update_tids = Dict{String, Int}()
     try
         while isopen(channel) || isready(channel)
-            tid, sources = take!(channel)
+            tid, timestamp, sources = take!(channel)
 
             tick!(rate)
             rates[name] = isnan(rate.value) ? 0.0 : rate.value
@@ -899,7 +908,8 @@ function stream_input(ctx, name, channel, downstream_neighbours, rates, monitors
                 end
             end
 
-            putall!(values(downstream_neighbours), VariableData(; tid=Int(tid), data=sources))
+            putall!(values(downstream_neighbours),
+                    VariableData(; tid=Int(tid), data=sources, timestamp=@something(timestamp, NaN)))
             @debug "Pushed input data from '$(name)' to: $(keys(downstream_neighbours))"
         end
     catch ex
@@ -935,7 +945,7 @@ function stream_external_dependency(name, input_neighbour, downstream_neighbours
                 end
             end
 
-            result = VariableData(input.tid, name, data)
+            result = VariableData(; tid=input.tid, name, data, timestamp=input.timestamp)
             putall!(values(downstream_neighbours), result)
             @debug "Pushed data for '$(name)' to: $(keys(downstream_neighbours))"
         end
@@ -1028,7 +1038,8 @@ function stream_variable(name, stream_output, upstream, downstream, deps, postpr
             else
                 -1, -1
             end
-            empty_result = VariableData(tid, name, nothing)
+            timestamp = train_timestamp(matched_data)
+            empty_result = VariableData(; tid, name, data=nothing, timestamp)
             @debug "Executing variable '$(name)'..."
             @lock worker_state.task_locks[name] begin
                 # Build args from deps, extracting subvariable values as
@@ -1129,12 +1140,12 @@ function stream_variable(name, stream_output, upstream, downstream, deps, postpr
 
             # Wrap subvariable values in VariableData
             for (subvar_name, subvar_value) in subvar_values
-                subvar_values[subvar_name] = wrap_result(subvar_value, tid, subvar_name)
+                subvar_values[subvar_name] = wrap_result(subvar_value, tid, subvar_name; timestamp)
             end
 
             # Send output (NaN rate before the second tick → report 0)
             update_rate = isnan(rate.value) ? 0.0 : rate.value
-            out = wrap_result(out, tid, name; subvariables=subvar_values, update_rate)
+            out = wrap_result(out, tid, name; subvariables=subvar_values, update_rate, timestamp)
             emit(out)
             @debug "Pushed output from '$(name)' to: $(keys(downstream))"
         end

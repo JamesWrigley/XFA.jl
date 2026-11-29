@@ -44,6 +44,14 @@ end
     VariableType_Unknown
 end
 
+# What the x axis of a scalar history shows
+@enum TimeAxis begin
+    TimeAxis_TrainId
+    TimeAxis_LocalTime
+    TimeAxis_UTC
+    TimeAxis_TimeAgo
+end
+
 
 ### Plotting types
 
@@ -272,11 +280,12 @@ end
     type::VariableType = VariableType_Unknown
 
     # This field is only used for non-scalar data. Scalar data is stored as a
-    # CircularBuffer with a parallel CircularBuffer for train IDs.
+    # CircularBuffer with a parallel `scalar_history`.
     trainId::Int = -1
 
-    # Train IDs for scalar data, parallel to `data` when it's a CircularBuffer
-    scalar_tids::Maybe{CircularBuffer{Int}} = nothing
+    # The (train ID, timestamp) of each value of scalar data, parallel to `data`
+    # when it's a CircularBuffer
+    scalar_history::Maybe{CircularBuffer{Tuple{Int, Float64}}} = nothing
 
     # Background array decompression. `decode_task` is this variable's in-flight
     # decode (or nothing); while it's running draw_plots drops newer frames
@@ -287,9 +296,12 @@ end
     decode_variable::Maybe{VariableData} = nothing
     spare_buffer::Maybe{Array} = nothing
 
-    # Contiguous caches for plotting scalar CircularBuffer data
+    # Contiguous caches for plotting scalar data. The time-ago cache is refilled
+    # every frame it's drawn.
     const scalar_data_cache::Vector{Float64} = Float64[]
     const scalar_tids_cache::Vector{Float64} = Float64[]
+    const scalar_timestamps_cache::Vector{Float64} = Float64[]
+    const scalar_time_ago_cache::Vector{Float64} = Float64[]
 
     # Processing rate (Hz) reported by the engine.
     update_rate::Float64 = 0.0
@@ -355,6 +367,9 @@ end
     const update_every::Ref{Cint} = Ref(Cint(1))
     update_age::Int = 0
     matched_tid::Int = -1
+    # The time axis this view shows, see update_time_axis!
+    time_axis::TimeAxis = TimeAxis_TrainId
+    time_ago_unit::Tuple{Float64, String} = (1.0, "s")
 end
 
 # A plot window: the view, and the state of the plot's axes. `id` is also the
@@ -975,6 +990,7 @@ end
     window_shadow::Maybe{WindowShadow} = nothing
     mono_font::Ptr{ig.lib.ImFont} = C_NULL
     font_percent::Cint = Cint(100)
+    time_axis::TimeAxis = TimeAxis_LocalTime
 
     # Each undocked viewport's (Pos, Size) at the last sync_viewport_geometry() check
     viewport_geometry::Dict{ig.ImGuiID, Tuple{ImVec2, ImVec2}} = Dict{ig.ImGuiID, Tuple{ImVec2, ImVec2}}()
@@ -1014,11 +1030,14 @@ function GuiState(settings::Dict; kwargs...)
     engine_working_dir = get(gui, "engine_working_dir", "~/xfa")
     client_type_current_item = Cint(get(gui, "client_type", 0))
     font_percent = Cint(get(gui, "font_percent", 100))
+    time_axis_name = get(gui, "time_axis", "TimeAxis_LocalTime")
+    i = findfirst(x -> string(x) == time_axis_name, instances(TimeAxis))
+    time_axis = isnothing(i) ? TimeAxis_LocalTime : instances(TimeAxis)[i]
 
     client = ClientState(settings; embedded_engine = client_type_current_item == 1)
 
     GuiState(; address, julia_module, engine_environment, engine_working_dir,
-             client_type_current_item, font_percent, client, kwargs...)
+             client_type_current_item, font_percent, time_axis, client, kwargs...)
 end
 
 function Base.setproperty!(state::GuiState, sym::Symbol, x)

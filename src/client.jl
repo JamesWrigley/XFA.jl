@@ -975,8 +975,8 @@ function store_variable_data!(client, variable::VariableData)
     if !haskey(client.variable_data, name)
         if data isa Number
             values = CircularBuffer{Float64}(SCALAR_BUFFER_CAPACITY)
-            tids = CircularBuffer{Int}(SCALAR_BUFFER_CAPACITY)
-            client.variable_data[name] = VariableStore(; data=values, scalar_tids=tids)
+            scalar_history = CircularBuffer{Tuple{Int, Float64}}(SCALAR_BUFFER_CAPACITY)
+            client.variable_data[name] = VariableStore(; data=values, scalar_history)
         elseif data isa AbstractArray
             client.variable_data[name] = VariableStore(; data)
         elseif data isa CompressedArray

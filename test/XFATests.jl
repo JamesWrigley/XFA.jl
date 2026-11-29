@@ -506,9 +506,9 @@ end
     @testset "Train matching" begin
         function scalar_store(pairs...)
             store = XFA.VariableStore(; data=XFA.CircularBuffer{Float64}(10), type=XFA.VariableType_Scalar,
-                                      scalar_tids=XFA.CircularBuffer{Int}(10))
+                                      scalar_history=XFA.CircularBuffer{Tuple{Int, Float64}}(10))
             for (tid, value) in pairs
-                push!(store.scalar_tids, tid)
+                push!(store.scalar_history, (tid, NaN))
                 push!(store.data, value)
             end
             store
@@ -582,6 +582,15 @@ end
         spec = XFA.default_spec("scalar", scalar)
         @test (only(spec.layers).x.field, spec.xlabel) == ("trainId", "trainId")
         @test XFA.field_values("scalar", scalar, "trainId") === scalar.scalar_tids_cache
+
+        # On a time axis its train IDs are swapped for their timestamps, or ages
+        view = XFA.SpecView(; source=XFA.DefaultSpec("scalar", XFA.ModelOverlay[]), id="scalar")
+        push!(scalar.scalar_timestamps_cache, time() - 120)
+        view.time_axis = XFA.TimeAxis_UTC
+        @test XFA.x_values(view, "scalar", scalar, "trainId") === scalar.scalar_timestamps_cache
+        view.time_axis = XFA.TimeAxis_TimeAgo
+        view.time_ago_unit = (60.0, "min")
+        @test only(XFA.x_values(view, "scalar", scalar, "trainId")) ≈ -2 atol=0.1
     end
 
     @testset "Multi-series layers" begin

@@ -49,7 +49,7 @@ end
 
 function (feeder::RecordingFeeder)(channel)
     for (tid, x) in feeder.trains
-        put!(channel, (tid, Dict("camera" => Dict("data" => x))))
+        put!(channel, (tid, nothing, Dict("camera" => Dict("data" => x))))
     end
 end
 
@@ -492,7 +492,7 @@ end
     using Main.PostprocessorLibrary: TestMean, TestWindow
 
     @Input function input(::Context.MockInput, output)
-        put!(output, (0, Dict("foo" => Dict("bar" => [1, 2, 3]))))
+        put!(output, (0, nothing, Dict("foo" => Dict("bar" => [1, 2, 3]))))
     end
     x = Context.MockInput()
 
@@ -550,9 +550,9 @@ end
     param_value = -1
 
     @Input function input(::Context.MockInput, output)
-        put!(output, (0, Dict("foo" => Dict("bar" => 1:10))))
+        put!(output, (0, nothing, Dict("foo" => Dict("bar" => 1:10))))
         wait(next_input)
-        put!(output, (1, Dict("foo" => Dict("bar" => 1:10))))
+        put!(output, (1, nothing, Dict("foo" => Dict("bar" => 1:10))))
     end
     i = Context.MockInput()
 
@@ -583,7 +583,7 @@ end
     using Main.PostprocessorLibrary: TestOffset
 
     @Input function input(::Context.MockInput, output)
-        put!(output, (0, Dict("foo" => Dict("bar" => 1), "motor" => Dict("pos" => 10, "other" => 20))))
+        put!(output, (0, nothing, Dict("foo" => Dict("bar" => 1), "motor" => Dict("pos" => 10, "other" => 20))))
     end
     i = Context.MockInput()
 
@@ -734,7 +734,7 @@ end
         ctx = Context.load_from_string("""
         @Input function input(::Context.MockInput, output)
             for tid in 9:10
-                put!(output, (tid, Dict("foo" => Dict("bar" => 1))))
+                put!(output, (tid, nothing, Dict("foo" => Dict("bar" => 1))))
             end
         end
         i = Context.MockInput()
@@ -767,7 +767,7 @@ end
         @Input function input(::Context.MockInput, output)
             Context.begin_run(Context.current_ctx, 1234, 5, 1)
             for tid in 1:31
-                put!(output, (tid, Dict("foo" => Dict("bar" => 1))))
+                put!(output, (tid, nothing, Dict("foo" => Dict("bar" => 1))))
                 if tid == 10
                     Context.end_run(Context.current_ctx, 1234, 5, 10)
                 end
@@ -1059,7 +1059,7 @@ end
 
     @Input function input(::Context.MockInput, output)
         for tid in 1:2
-            put!(output, (tid, Dict("foo" => Dict("bar" => 10tid))))
+            put!(output, (tid, nothing, Dict("foo" => Dict("bar" => 10tid))))
         end
     end
     i = Context.MockInput()
@@ -1092,7 +1092,7 @@ end
     photon_energy = Parameter(0.0)
 
     @Input function input(_::Context.MockInput, output)
-        put!(output, (0, Dict("camera" => Dict("data" => 42))))
+        put!(output, (0, nothing, Dict("camera" => Dict("data" => 42))))
     end
 
     x = Context.MockInput()
@@ -1146,7 +1146,7 @@ end
         # (train, foo.bar update tid, baz value, baz update tid). The first train
         # carries the trainmatcher's placeholder for a not-yet-valued property.
         for (tid, bar_tid, baz, baz_tid) in ((1, 0, nothing, 0), (2, 0, "b0", 0), (3, 2, "b0", 0), (4, 3, "b3", 3))
-            put!(output, (tid, Dict("DEV" => Dict("foo.bar.value" => bar_tid * 10,
+            put!(output, (tid, nothing, Dict("DEV" => Dict("foo.bar.value" => bar_tid * 10,
                                                    "foo.bar.timestamp.tid" => bar_tid,
                                                    "baz.value" => baz,
                                                    "baz.timestamp.tid" => baz_tid))))
@@ -1209,9 +1209,9 @@ end
     end
 
     @Input function input(::Context.MockInput, output)
-        put!(output, (1, Dict("CTRL" => Dict("target.value" => "motor", "target.timestamp.tid" => 1))))
+        put!(output, (1, nothing, Dict("CTRL" => Dict("target.value" => "motor", "target.timestamp.tid" => 1))))
         for tid in 2:4
-            put!(output, (tid, Dict("motor" => Dict("pos" => tid))))
+            put!(output, (tid, nothing, Dict("motor" => Dict("pos" => tid))))
         end
     end
     x = Context.MockInput()
@@ -1288,7 +1288,7 @@ end
     Context.get_sources(m::Motors) = [SourceInfo("", name, "Motor") for name in m.names]
     Context.update_sources(::Motors, _) = nothing
     @Input function input(m::Motors, output)
-        put!(output, (1, Dict(name => Dict("pos" => 1) for name in m.names)))
+        put!(output, (1, nothing, Dict(name => Dict("pos" => 1) for name in m.names)))
     end
     """
 
@@ -1330,7 +1330,7 @@ end
                             train(3, "ACQUIRING", 0.1, 9.0), train(4, "ACQUIRING", 0.0, 1.0),
                             train(5, "ACQUIRING", 0.1, 2.0), train(6, "PAUSED", 0.1, 3.0),
                             train(7, "ACQUIRING", 0.2, 4.0), train(8, "ON", 0.2, 5.0)]
-            put!(output, (tid, data))
+            put!(output, (tid, nothing, data))
         end
     end
     x = Context.MockInput()
@@ -1701,7 +1701,7 @@ end
             tid = 0
             data = Dict("camera" => Dict("data" => rand(100, 100)))
             while true
-                put!(output, (tid, data))
+                put!(output, (tid, nothing, data))
                 tid += 1
             end
         end
@@ -1723,7 +1723,7 @@ end
         # Test executing external dependency variables
         ctx = Context.load_from_string("""
         @Input function fakecamera(::Context.MockInput, output)
-            put!(output, (0, Dict("camera" => Dict("data" => 42))))
+            put!(output, (0, nothing, Dict("camera" => Dict("data" => 42))))
         end
 
         @Variable foo -> karabo"camera.data"
@@ -1740,10 +1740,10 @@ end
         @test istaskdone(ctx.external_dependency_tasks["camera.data"])
         @test take!(ctx.stream_output) == VariableData(0, "foo", 42)
 
-        # Test executing variables
+        # Test executing variables, which carry their input's timestamp
         ctx = Context.load_from_string("""
         @Input function input(::Context.MockInput, output)
-            put!(output, (0, Dict("motor1" => Dict("pos" => 1), "motor2" => Dict("pos" => 2))))
+            put!(output, (0, 100.5, Dict("motor1" => Dict("pos" => 1), "motor2" => Dict("pos" => 2))))
         end
         x = Context.MockInput()
 
@@ -1757,14 +1757,14 @@ end
             @test keys(ctx.variable_tasks) == Set(["motor1", "bar"])
             @test timedwait(() -> istaskdone(ctx.variable_tasks["bar"]), 5) == :ok
         end
-        @test take!(ctx.stream_output) == VariableData(0, "motor1", 1)
-        @test take!(ctx.stream_output) == VariableData(0, "bar", 3)
+        @test take!(ctx.stream_output) == VariableData(; tid=0, name="motor1", data=1, timestamp=100.5)
+        @test take!(ctx.stream_output) == VariableData(; tid=0, name="bar", data=3, timestamp=100.5)
 
         # Variables that throw shouldn't cause execution of the other variables to
         # fail.
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
-            put!(output, (0, Dict("motor1" => Dict("pos" => 1))))
+            put!(output, (0, nothing, Dict("motor1" => Dict("pos" => 1))))
         end
         x = Context.MockInput()
 
@@ -1790,7 +1790,7 @@ end
         # Variables that fail should block downstream dependencies from running
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
-            put!(output, (0, Dict("motor1" => Dict("pos" => 1))))
+            put!(output, (0, nothing, Dict("motor1" => Dict("pos" => 1))))
         end
         x = Context.MockInput()
 
@@ -1814,7 +1814,7 @@ end
         # Slightly more complicated DAG to test that everything is wired up correctly
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
-            put!(output, (0, Dict("motor1" => Dict("pos" => 1), "motor2" => Dict("pos" => 1))))
+            put!(output, (0, nothing, Dict("motor1" => Dict("pos" => 1), "motor2" => Dict("pos" => 1))))
         end
         i = Context.MockInput()
 
@@ -1849,7 +1849,7 @@ end
         # Test scheduling with groups and parameters
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
-            put!(output, (0, Dict("motor1" => Dict("pos" => 1))))
+            put!(output, (0, nothing, Dict("motor1" => Dict("pos" => 1))))
         end
         x = Context.MockInput()
 
@@ -1875,7 +1875,7 @@ end
         # Test subvariable execution
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
-            put!(output, (0, Dict("motor1" => Dict("pos" => 10))))
+            put!(output, (0, nothing, Dict("motor1" => Dict("pos" => 10))))
         end
         x = Context.MockInput()
 
@@ -1904,7 +1904,7 @@ end
         # tid, name, and subvariables but preserves metadata fields.
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
-            put!(output, (5, Dict("motor1" => Dict("pos" => 10))))
+            put!(output, (5, nothing, Dict("motor1" => Dict("pos" => 10))))
         end
         x = Context.MockInput()
 
@@ -1938,7 +1938,7 @@ end
         Context.update_sources(::Foo, _) = nothing
 
         @Input function input(foo::Foo, output)
-            put!(output, (0, Dict("foo" => Dict("x" => foo.x))))
+            put!(output, (0, nothing, Dict("foo" => Dict("x" => foo.x))))
         end
 
         foo = Foo(; x=42)
@@ -1954,7 +1954,7 @@ end
         # Test the Meta module
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
-            put!(output, (42, Dict("motor1" => Dict("pos" => 1))))
+            put!(output, (42, nothing, Dict("motor1" => Dict("pos" => 1))))
         end
         x = Context.MockInput()
 
@@ -1984,9 +1984,9 @@ end
         next_input = Base.Event()
 
         @Input function input(::Context.MockInput, output)
-            put!(output, (42, Dict("motor1" => Dict("pos" => 1))))
+            put!(output, (42, nothing, Dict("motor1" => Dict("pos" => 1))))
             wait(next_input)
-            put!(output, (42, Dict("motor1" => Dict("pos" => 1))))
+            put!(output, (42, nothing, Dict("motor1" => Dict("pos" => 1))))
         end
         i = Context.MockInput()
 
@@ -2010,7 +2010,7 @@ end
         # Test that group parameter update handlers receive the group object
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
-            put!(output, (42, Dict("motor1" => Dict("pos" => 1))))
+            put!(output, (42, nothing, Dict("motor1" => Dict("pos" => 1))))
         end
         i = Context.MockInput()
 
@@ -2047,11 +2047,11 @@ end
         Context.input_topic(::TopicB) = "MID"
 
         @Input function sa2_input(::TopicA, output)
-            put!(output, (0, Dict("SA2_DEVICE" => Dict("val" => 10))))
+            put!(output, (0, nothing, Dict("SA2_DEVICE" => Dict("val" => 10))))
         end
 
         @Input function mid_input(::TopicB, output)
-            put!(output, (0, Dict("MID_DEVICE" => Dict("val" => 20))))
+            put!(output, (0, nothing, Dict("MID_DEVICE" => Dict("val" => 20))))
         end
 
         a = TopicA()
@@ -2096,7 +2096,7 @@ end
         # Test that single-input contexts still work without topics
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
-            put!(output, (0, Dict("motor" => Dict("pos" => 42))))
+            put!(output, (0, nothing, Dict("motor" => Dict("pos" => 42))))
         end
         x = Context.MockInput()
 
@@ -2114,7 +2114,7 @@ end
         ctx = Context.load_from_string(raw"""
         @Input function input(::Context.MockInput, output)
             for tid in 1:50
-                put!(output, (tid, Dict("det" => Dict("value" => tid))))
+                put!(output, (tid, nothing, Dict("det" => Dict("value" => tid))))
             end
         end
         x = Context.MockInput()
@@ -2144,7 +2144,7 @@ end
 
     @Input function input(::Context.MockInput, output)
         for tid in 1:n_trains
-            put!(output, (tid, Dict("motor" => Dict("pos" => tid))))
+            put!(output, (tid, nothing, Dict("motor" => Dict("pos" => tid))))
         end
     end
     x = Context.MockInput()

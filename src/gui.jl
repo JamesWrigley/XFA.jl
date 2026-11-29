@@ -265,6 +265,19 @@ function draw_main_menubar()
             ig.EndMenu()
         end
 
+        if ig.BeginMenu("View")
+            if ig.BeginMenu("Time axis")
+                for (mode, label) in ((TimeAxis_TrainId, "Train ID"), (TimeAxis_LocalTime, "Local time"),
+                                      (TimeAxis_UTC, "UTC"), (TimeAxis_TimeAgo, "Time ago"))
+                    if ig.MenuItem(label, C_NULL, state[].time_axis == mode)
+                        state[].time_axis = mode
+                    end
+                end
+                ig.EndMenu()
+            end
+            ig.EndMenu()
+        end
+
         if client.syncing
             Spinner()
         end
@@ -632,8 +645,8 @@ function clear_variable_data(store)
     if store.data isa CircularBuffer
         empty!(store.data)
     end
-    if !isnothing(store.scalar_tids)
-        empty!(store.scalar_tids)
+    if !isnothing(store.scalar_history)
+        empty!(store.scalar_history)
     end
 end
 
@@ -1945,8 +1958,8 @@ function draw_plots()
                 store.trainId = variable.tid
                 apply_metadata!(store, variable)
                 push!(new_tids, variable.tid)
-                if !isnothing(store.scalar_tids)
-                    empty!(store.scalar_tids)
+                if !isnothing(store.scalar_history)
+                    empty!(store.scalar_history)
                 end
             end
         end
@@ -1959,17 +1972,14 @@ function draw_plots()
                 push!(new_tids, variable.tid)
                 if x isa Number
                     apply_metadata!(store, variable)
-                    # Reset scalar_tids too, to preserve the parallel-length
-                    # invariant — store.data may have been overwritten outside
-                    # this loop (e.g. ArrayMetadata in client.jl) leaving stale tids.
-                    if !(store.data isa CircularBuffer)
+                    # Start a fresh history if there isn't one parallel to
+                    # `data`, e.g. after client.jl replaced it with ArrayMetadata.
+                    if !(store.data isa CircularBuffer) || isnothing(store.scalar_history)
                         store.data = CircularBuffer{Float64}(SCALAR_BUFFER_CAPACITY)
-                        store.scalar_tids = CircularBuffer{Int}(SCALAR_BUFFER_CAPACITY)
-                    elseif isnothing(store.scalar_tids)
-                        store.scalar_tids = CircularBuffer{Int}(SCALAR_BUFFER_CAPACITY)
+                        store.scalar_history = CircularBuffer{Tuple{Int, Float64}}(SCALAR_BUFFER_CAPACITY)
                     end
                     push!(store.data, x)
-                    push!(store.scalar_tids, variable.tid)
+                    push!(store.scalar_history, (variable.tid, variable.timestamp))
                 else
                     # Arrays are latest-wins: discard intermediate frames and
                     # decompress only the most recent one after the loop.
@@ -1992,19 +2002,23 @@ function draw_plots()
                     store.data = x
                     store.trainId = latest_array.tid
                     apply_metadata!(store, latest_array)
-                    if !isnothing(store.scalar_tids)
-                        empty!(store.scalar_tids)
+                    if !isnothing(store.scalar_history)
+                        empty!(store.scalar_history)
                     end
                 end
             end
 
             # Update contiguous caches for scalar data so plotting doesn't allocate
-            if !isnothing(store.scalar_tids) && store.data isa CircularBuffer
+            if !isnothing(store.scalar_history) && store.data isa CircularBuffer
                 n = length(store.data)
                 resize!(store.scalar_data_cache, n)
                 resize!(store.scalar_tids_cache, n)
+                resize!(store.scalar_timestamps_cache, n)
                 copyto!(store.scalar_data_cache, store.data)
-                copyto!(store.scalar_tids_cache, store.scalar_tids)
+                for (i, (tid, timestamp)) in enumerate(store.scalar_history)
+                    store.scalar_tids_cache[i] = tid
+                    store.scalar_timestamps_cache[i] = timestamp
+                end
             end
         end
 
@@ -2670,6 +2684,8 @@ function main(; test_engine=nothing, fps_limit=nothing, memory_log=false)
 
     # Setup ImPlot context
     implot_ctx = ImPlot.CreateContext()
+    ImPlot.GetStyle().Use24HourClock = true
+    ImPlot.GetStyle().UseISO8601 = true
 
     # Enable docking and viewports by default
     io = ig.GetIO()

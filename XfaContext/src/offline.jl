@@ -196,7 +196,7 @@ function offline_emitter(name, stream_output, downstream, value, tids)
 end
 
 # Shared driver for both `run` methods. Given a prepared `plan`, the matched
-# train ids and an `input_feeder` (called with a channel to push `(tid, data)`
+# train ids and an `input_feeder` (called with a channel to push `(tid, timestamp, data)`
 # per train, and `release!`d once a train is done), wire the single "offline"
 # input, run the streaming pipeline to completion and collect the per-train
 # results.
@@ -255,7 +255,7 @@ function run(ctx::ContextState, values::Dict; select=String[], override=Dict())
                 haskey(values, dep.name) || continue
                 get!(data, dep.source, Dict{String, Any}())[dep.property] = value_for_train(values[dep.name], tid)
             end
-            put!(channel, (tid, data))
+            put!(channel, (tid, nothing, data))
         end
     end
 

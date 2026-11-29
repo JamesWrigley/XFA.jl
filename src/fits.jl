@@ -2,7 +2,7 @@ using CurveFit: NonlinearCurveFitProblem, CurveFitProblem, LinearCurveFitAlgorit
     ScalarModel, solve
 using CurveFit.SciMLBase: successful_retcode
 using SpecialFunctions: erf as base_erf
-using NaNStatistics: nanmean
+using NaNStatistics: nanmean, nanminimum
 using FFTW: rfft, rfftfreq
 using Statistics: median
 
