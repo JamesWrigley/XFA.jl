@@ -118,11 +118,9 @@ function ssh_initialize(state::GuiState)
     ssh_initialize_hop(state, 1, user)
 end
 
-# Pin every SSH session's actor + fd poller to one dedicated default-pool
-# thread so their per-poll notify/wait handshake stays thread-local instead of
-# thrashing the cross-thread scheduler. The last default thread tends to be
-# quieter than the first, which GUI/engine work lands on.
-ssh_pin_tid() = first(Threads.threadpooltids(:default))
+# Pin the SSH sessions' tasks to thread 1, which runs the libuv event loop, so
+# their hand-offs with libuv don't wake other threads.
+ssh_pin_tid() = 1
 
 function ssh_open_session(client::ClientState, hop_idx, user)
     ssh_state = client.ssh_hops[hop_idx]
