@@ -24,6 +24,8 @@ import HTTP: WebSockets
 import XfaContext
 using XfaContext: ContextState, VariableData, Parameter, Displayable, SourceInfo, VariableSpec, KaraboDevice
 using ..XfaEngine: RoutingRule, RemapRule
+using ..ZfpWorkspaces: receive_buffer
+using Base.ScopedValues: @with
 
 
 # Max websocket frame size for client-engine traffic. The HTTP.jl default of
@@ -289,9 +291,16 @@ function server_send(ws::WebSockets.WebSocket, msg::AbstractMessage;
     _send(ws, next_server_id(), msg; reply_to)
 end
 
+# Deserialize a received message. Compressed arrays in it are views into
+# `bytes`, so it must not be modified afterwards.
+function decode(bytes::Vector{UInt8})::Envelope
+    # deserialize() only sees the IOBuffer, so pass `bytes` along for
+    # CompressedArray to take views of
+    return @with receive_buffer => bytes deserialize(IOBuffer(bytes))
+end
+
 function receive(ws::WebSockets.WebSocket)::Envelope
-    buffer = IOBuffer(WebSockets.receive(ws))
-    return deserialize(buffer)
+    return decode(WebSockets.receive(ws))
 end
 
 end

@@ -4,6 +4,8 @@ using ZfpCompression: zfp_compress!, zfp_decompress!, zfp_promote!, zfp_demote!
 using NaNStatistics: nanmean
 using Statistics: median!
 using DimensionalData: DimensionalData as DD
+using Serialization: Serialization, AbstractSerializer, serialize, deserialize
+using Base.ScopedValues: ScopedValue
 
 export ZfpWorkspace, CompressedArray, compress_array,
        decompress_array, decompress_array!, allocate_array, restore_dims,
@@ -76,11 +78,14 @@ struct DimArrayInfo
     metadata::Dict
 end
 
+const ByteView = SubArray{UInt8, 1, Vector{UInt8}, Tuple{UnitRange{Int}}, true}
+
 # Result of compress_array. `data` and `nonfinite_mask` alias the producing
 # workspace's scratch buffers — copy them if you need to retain past the next
-# compress_array call.
+# compress_array call. A received `data` may be a view into the message it
+# arrived in (see receive_buffer).
 @kwdef struct CompressedArray
-    data::Vector{UInt8}
+    data::Union{Vector{UInt8}, ByteView}
     shape::Vector{Int}
     original_eltype::DataType
     nonfinite_mask::Union{Nothing, Vector{UInt8}} = nothing
@@ -88,6 +93,41 @@ end
     # Set when the input was a DimArray; carries the dimension info needed to
     # reconstruct it after decompression (see restore_dims).
     dims::Union{DimArrayInfo, Nothing} = nothing
+end
+
+# The message currently being deserialized, set by the receiver while it
+# deserializes from an IOBuffer over the whole message.
+const receive_buffer = ScopedValue{Union{Vector{UInt8}, Nothing}}(nothing)
+
+# The payload is written raw after the other fields so it can be read back
+# without a copy.
+function Serialization.serialize(s::AbstractSerializer, ca::CompressedArray)
+    Serialization.serialize_type(s, CompressedArray)
+    serialize(s, ca.shape)
+    serialize(s, ca.original_eltype)
+    serialize(s, ca.nonfinite_mask)
+    serialize(s, ca.dims)
+    write(s.io, Int64(length(ca.data)))
+    write(s.io, ca.data)
+end
+
+function Serialization.deserialize(s::AbstractSerializer, ::Type{CompressedArray})
+    shape = deserialize(s)
+    original_eltype = deserialize(s)
+    nonfinite_mask = deserialize(s)
+    dims = deserialize(s)
+    n = Int(read(s.io, Int64))
+    buffer = receive_buffer[]
+    data = if isnothing(buffer)
+        read(s.io, n)
+    else
+        # View the payload in place in the received message, which the
+        # IOBuffer reads from the start of.
+        offset = position(s.io)
+        skip(s.io, n)
+        view(buffer, offset + 1:offset + n)
+    end
+    return CompressedArray(; data, shape, original_eltype, nonfinite_mask, dims)
 end
 
 # Adaptive default tolerance (negative k): quantize the robust displayed range

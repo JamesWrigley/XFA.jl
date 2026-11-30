@@ -1378,8 +1378,7 @@ function handle_server(state)
                 send(client, GetContextInfo())
 
                 for msg_bytes in ws
-                    buffer = IOBuffer(msg_bytes)
-                    envelope::Envelope = deserialize(buffer)
+                    envelope = Protocol.decode(msg_bytes)
 
                     replied_to = if !isnothing(envelope.reply_to)
                         pop!(client.pending_requests, envelope.reply_to, nothing)
