@@ -1925,103 +1925,110 @@ function decode_frame(ws::ZfpWorkspace, ca::CompressedArray, spare)
     end
 end
 
-function draw_plots()
-    client = state[].client
+# Apply the updates queued for a variable since the last frame. Returns the
+# train IDs that updated it.
+function update_store!(client, name, store)
+    new_tids = Set{Int}()
 
-    # Update all the observables
-    updated_variables = Dict{String, Set{Int}}()
-    for (name, store) in client.variable_data
-        new_tids = Set{Int}()
-
-        # Pick up a finished background decode (may finish on an idle frame, so
-        # this runs before the isready check).
-        if !isnothing(store.decode_task) && istaskdone(store.decode_task)
-            # Clear before fetching so a failed decode drops the frame instead of
-            # wedging the variable on a task that rethrows every frame.
-            task = store.decode_task
-            variable = store.decode_variable
-            store.decode_task = nothing
-            store.decode_variable = nothing
-            decoded = try
-                fetch(task)
-            catch err
-                @error "Failed to decompress array for $name" exception=(err, catch_backtrace())
-                nothing
+    # Pick up a finished background decode (may finish on an idle frame, so
+    # this runs before the isready check).
+    if !isnothing(store.decode_task) && istaskdone(store.decode_task)
+        # Clear before fetching so a failed decode drops the frame instead of
+        # wedging the variable on a task that rethrows every frame.
+        task = store.decode_task
+        variable = store.decode_variable
+        store.decode_task = nothing
+        store.decode_variable = nothing
+        decoded = try
+            fetch(task)
+        catch err
+            @error "Failed to decompress array for $name" exception=(err, catch_backtrace())
+            nothing
+        end
+        if !isnothing(decoded)
+            prev = store.data
+            # Retire the old display buffer as the next spare. nothing (fresh
+            # alloc) when prev isn't a plain array, else the spare would alias
+            # the just-decoded buffer and a later decode would clobber it.
+            store.spare_buffer = prev isa DimArray ? parent(prev) : prev isa Array ? prev : nothing
+            store.data = decoded
+            store.trainId = variable.tid
+            apply_metadata!(store, variable)
+            push!(new_tids, variable.tid)
+            if !isnothing(store.scalar_history)
+                empty!(store.scalar_history)
             end
-            if !isnothing(decoded)
-                prev = store.data
-                # Retire the old display buffer as the next spare. nothing (fresh
-                # alloc) when prev isn't a plain array, else the spare would alias
-                # the just-decoded buffer and a later decode would clobber it.
-                store.spare_buffer = prev isa DimArray ? parent(prev) : prev isa Array ? prev : nothing
-                store.data = decoded
-                store.trainId = variable.tid
+        end
+    end
+
+    if isready(store.updates)
+        latest_array = nothing  # only the last array frame is kept
+        while isready(store.updates)
+            variable = take!(store.updates)
+            x = variable.data
+            push!(new_tids, variable.tid)
+            if x isa Number
                 apply_metadata!(store, variable)
-                push!(new_tids, variable.tid)
+                # Start a fresh history if there isn't one parallel to
+                # `data`, e.g. after client.jl replaced it with ArrayMetadata.
+                if !(store.data isa CircularBuffer) || isnothing(store.scalar_history)
+                    store.data = CircularBuffer{Float64}(SCALAR_BUFFER_CAPACITY)
+                    store.scalar_history = CircularBuffer{Tuple{Int, Float64}}(SCALAR_BUFFER_CAPACITY)
+                end
+                push!(store.data, x)
+                push!(store.scalar_history, (variable.tid, variable.timestamp))
+            else
+                # Arrays are latest-wins: discard intermediate frames and
+                # decompress only the most recent one after the loop.
+                latest_array = variable
+            end
+        end
+
+        if !isnothing(latest_array)
+            x = latest_array.data
+            if x isa CompressedArray
+                # Skip if already decoding (drop the frame, a newer one will
+                # arrive); otherwise decode off-thread into the spare buffer.
+                if isnothing(store.decode_task)
+                    ws = get!(() -> ZfpWorkspace(), client.zfp_workspaces, name)
+                    spare = store.spare_buffer
+                    store.decode_variable = latest_array
+                    store.decode_task = Threads.@spawn decode_frame(ws, x, spare)
+                end
+            else
+                store.data = x
+                store.trainId = latest_array.tid
+                apply_metadata!(store, latest_array)
                 if !isnothing(store.scalar_history)
                     empty!(store.scalar_history)
                 end
             end
         end
 
-        if isready(store.updates)
-            latest_array = nothing  # only the last array frame is kept
-            while isready(store.updates)
-                variable = take!(store.updates)
-                x = variable.data
-                push!(new_tids, variable.tid)
-                if x isa Number
-                    apply_metadata!(store, variable)
-                    # Start a fresh history if there isn't one parallel to
-                    # `data`, e.g. after client.jl replaced it with ArrayMetadata.
-                    if !(store.data isa CircularBuffer) || isnothing(store.scalar_history)
-                        store.data = CircularBuffer{Float64}(SCALAR_BUFFER_CAPACITY)
-                        store.scalar_history = CircularBuffer{Tuple{Int, Float64}}(SCALAR_BUFFER_CAPACITY)
-                    end
-                    push!(store.data, x)
-                    push!(store.scalar_history, (variable.tid, variable.timestamp))
-                else
-                    # Arrays are latest-wins: discard intermediate frames and
-                    # decompress only the most recent one after the loop.
-                    latest_array = variable
-                end
-            end
-
-            if !isnothing(latest_array)
-                x = latest_array.data
-                if x isa CompressedArray
-                    # Skip if already decoding (drop the frame, a newer one will
-                    # arrive); otherwise decode off-thread into the spare buffer.
-                    if isnothing(store.decode_task)
-                        ws = get!(() -> ZfpWorkspace(), client.zfp_workspaces, name)
-                        spare = store.spare_buffer
-                        store.decode_variable = latest_array
-                        store.decode_task = Threads.@spawn decode_frame(ws, x, spare)
-                    end
-                else
-                    store.data = x
-                    store.trainId = latest_array.tid
-                    apply_metadata!(store, latest_array)
-                    if !isnothing(store.scalar_history)
-                        empty!(store.scalar_history)
-                    end
-                end
-            end
-
-            # Update contiguous caches for scalar data so plotting doesn't allocate
-            if !isnothing(store.scalar_history) && store.data isa CircularBuffer
-                n = length(store.data)
-                resize!(store.scalar_data_cache, n)
-                resize!(store.scalar_tids_cache, n)
-                resize!(store.scalar_timestamps_cache, n)
-                copyto!(store.scalar_data_cache, store.data)
-                for (i, (tid, timestamp)) in enumerate(store.scalar_history)
-                    store.scalar_tids_cache[i] = tid
-                    store.scalar_timestamps_cache[i] = timestamp
-                end
+        # Update contiguous caches for scalar data so plotting doesn't allocate
+        if !isnothing(store.scalar_history) && store.data isa CircularBuffer
+            n = length(store.data)
+            resize!(store.scalar_data_cache, n)
+            resize!(store.scalar_tids_cache, n)
+            resize!(store.scalar_timestamps_cache, n)
+            copyto!(store.scalar_data_cache, store.data)
+            for (i, (tid, timestamp)) in enumerate(store.scalar_history)
+                store.scalar_tids_cache[i] = tid
+                store.scalar_timestamps_cache[i] = timestamp
             end
         end
+    end
 
+    return new_tids
+end
+
+function draw_plots()
+    client = state[].client
+
+    # Update all the observables
+    updated_variables = Dict{String, Set{Int}}()
+    for (name, store) in client.variable_data
+        new_tids = update_store!(client, name, store)
         if !isempty(new_tids)
             updated_variables[name] = new_tids
         end
