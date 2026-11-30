@@ -530,7 +530,7 @@ function restart_engine(state)
     client.ws_forwarder = nothing
     client.worker_info = Dict()
     client.engine = nothing
-    empty!(client.variable_data)
+    @lock client.lock empty!(client.variable_data)
 
     # Re-initialize the engine
     initialize_engine(state)
@@ -956,7 +956,8 @@ function store_variable_data!(client, variable::VariableData)
     # plot. Skip data-flow updates in this path.
     if data isa ArrayMetadata
         if !haskey(client.variable_data, name)
-            client.variable_data[name] = VariableStore(; data)
+            # The render thread iterates variable_data while holding the lock
+            @lock client.lock client.variable_data[name] = VariableStore(; data)
         end
         store = client.variable_data[name]
         store.data = data
@@ -971,20 +972,21 @@ function store_variable_data!(client, variable::VariableData)
     end
 
     if !haskey(client.variable_data, name)
-        if data isa Number
+        new_store = if data isa Number
             values = CircularBuffer{Float64}(SCALAR_BUFFER_CAPACITY)
             scalar_history = CircularBuffer{Tuple{Int, Float64}}(SCALAR_BUFFER_CAPACITY)
-            client.variable_data[name] = VariableStore(; data=values, scalar_history)
+            VariableStore(; data=values, scalar_history)
         elseif data isa AbstractArray
-            client.variable_data[name] = VariableStore(; data)
+            VariableStore(; data)
         elseif data isa CompressedArray
             # The buffer is uninitialised, so only decode into it
-            client.variable_data[name] = VariableStore(; data=ArrayMetadata(data.original_eltype, data.shape),
-                                                       spare_buffer=allocate_array(data))
+            VariableStore(; data=ArrayMetadata(data.original_eltype, data.shape),
+                          spare_buffer=allocate_array(data))
         else
             @error "Unsupported variable type: $(typeof(data))"
             return
         end
+        @lock client.lock client.variable_data[name] = new_store
     end
 
     store = client.variable_data[name]
@@ -1206,8 +1208,10 @@ function handle_msg(state, msg, replied_to::Union{PendingRequest, Nothing}=nothi
                 state.select_tab = MainTab_Pipeline
             end
 
-            filter!(kv -> haskey(client.context.context_state, kv.first), client.variable_data)
-            filter!(kv -> haskey(client.context.context_state, kv.first), client.variable_logs)
+            @lock client.lock begin
+                filter!(kv -> haskey(client.context.context_state, kv.first), client.variable_data)
+                filter!(kv -> haskey(client.context.context_state, kv.first), client.variable_logs)
+            end
 
             # The new context has its own inputs, so the sources we complete
             # against have changed.
@@ -1247,7 +1251,8 @@ function handle_msg(state, msg, replied_to::Union{PendingRequest, Nothing}=nothi
                 end
             else
                 if !haskey(client.variable_logs, node)
-                    client.variable_logs[node] = VariableLogs()
+                    # The render thread iterates variable_logs while holding the lock
+                    @lock client.lock client.variable_logs[node] = VariableLogs()
                 end
                 logs = client.variable_logs[node]
                 push_log!(logs.records, record)
