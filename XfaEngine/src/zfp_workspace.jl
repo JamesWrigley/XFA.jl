@@ -95,12 +95,10 @@ const ByteView = SubArray{UInt8, 1, Vector{UInt8}, Tuple{UnitRange{Int}}, true}
     dims::Union{DimArrayInfo, Nothing} = nothing
 end
 
-# The message currently being deserialized, set by the receiver while it
-# deserializes from an IOBuffer over the whole message.
+# The message being deserialized, set by Protocol.decode()
 const receive_buffer = ScopedValue{Union{Vector{UInt8}, Nothing}}(nothing)
 
-# The payload is written raw after the other fields so it can be read back
-# without a copy.
+# The payload is written raw so it can be read back without a copy
 function Serialization.serialize(s::AbstractSerializer, ca::CompressedArray)
     Serialization.serialize_type(s, CompressedArray)
     serialize(s, ca.shape)
@@ -121,8 +119,8 @@ function Serialization.deserialize(s::AbstractSerializer, ::Type{CompressedArray
     data = if isnothing(buffer)
         read(s.io, n)
     else
-        # View the payload in place in the received message, which the
-        # IOBuffer reads from the start of.
+        # The IOBuffer reads the message from its start, so its position
+        # indexes into `buffer`
         offset = position(s.io)
         skip(s.io, n)
         view(buffer, offset + 1:offset + n)
@@ -137,30 +135,39 @@ function auto_tol(noise_sigma::Float64, signal_range::Float64, n_levels::Int, k_
     return max(signal_range / n_levels, k_noise * noise_sigma)
 end
 
-# Fast, robust per-frame scale estimates from one subsampled pass over every 4th
-# element. noise_sigma is the MAD of adjacent differences (differencing high-passes
+# Fast, robust per-frame scale estimates from one subsampled pass over the
+# elements. noise_sigma is the MAD of adjacent differences (differencing high-passes
 # away the pedestal, /sqrt(2) undoes the variance doubling; 1.4826 is the Gaussian
-# factor). signal_range is the 1st-99th percentile spread of the values — the
-# robust displayed range, which unlike a central MAD tracks bimodal / HDR frames.
-# Samples touching a non-finite value are skipped.
+# factor). std_sigma uses the standard deviation instead, which isn't robust but
+# stays non-zero when most adjacent values are equal. signal_range is
+# the 1st-99th percentile spread of the values — the robust displayed range, which
+# unlike a central MAD tracks bimodal / HDR frames. Samples touching a non-finite
+# value are skipped.
 function estimate_scales(ws::ZfpWorkspace, arr::DenseArray{<:AbstractFloat})
     a = vec(arr)
-    n = length(1:4:length(a) - 1)
+    # More samples only make the selections below slower
+    stride = max(4, cld(length(a), 2_000))
+    n = length(1:stride:length(a) - 1)
     resize!(ws.noise_scratch, n)
     resize!(ws.value_scratch, n)
     m = 0
-    @inbounds for i in 1:4:length(a) - 1
+    diff_sum = 0.0
+    diff_sumsq = 0.0
+    @inbounds for i in 1:stride:length(a) - 1
         x = Float64(a[i])
         d = Float64(a[i + 1]) - x
         if isfinite(d)
             m += 1
             ws.noise_scratch[m] = d
             ws.value_scratch[m] = x
+            diff_sum += d
+            diff_sumsq += d * d
         end
     end
     if m < 2
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     end
+    std_sigma = sqrt(max(diff_sumsq / m - (diff_sum / m)^2, 0.0)) / sqrt(2)
 
     diffs = @view ws.noise_scratch[1:m]
     med = median!(diffs)
@@ -174,7 +181,7 @@ function estimate_scales(ws::ZfpWorkspace, arr::DenseArray{<:AbstractFloat})
     hi = partialsort!(vals, clamp(round(Int, 0.99 * (m - 1)) + 1, 1, m))
     signal_range = hi - lo
 
-    return noise_sigma, signal_range
+    return noise_sigma, std_sigma, signal_range
 end
 
 function should_compress(arr::AbstractArray)
@@ -252,7 +259,12 @@ function compress_array(ws::ZfpWorkspace, arr::DenseArray{T}; k::Real=-1) where 
     if k == 0
         zfp_compress!(ws.compressed, src)  # lossless
     else
-        noise_sigma, signal_range = estimate_scales(ws, src)
+        noise_sigma, std_sigma, signal_range = estimate_scales(ws, src)
+        # The MAD is 0 when most neighbouring pixels are equal (e.g. sparse
+        # low-count frames), which would make the tolerance effectively lossless
+        if T <: Integer && noise_sigma == 0
+            noise_sigma = std_sigma
+        end
         n_levels, k_noise = T <: Integer ? (N_LEVELS_INT, K_NOISE_INT) : (N_LEVELS_FLOAT, K_NOISE_FLOAT)
         tol = k < 0 ? auto_tol(noise_sigma, signal_range, n_levels, k_noise) : k * noise_sigma
         zfp_compress!(ws.compressed, src; tol)
@@ -334,8 +346,14 @@ function decompress_array!(ws::ZfpWorkspace, out::DenseArray{T},
         fbuf = reshape(scratch, size(out))
         zfp_decompress!(fbuf, ca.data)
         lo, hi = F(typemin(T)), F(typemax(T))
+        # typemax(Int64) isn't representable in Float64 and rounds up past it
+        if hi > typemax(T)
+            hi = prevfloat(hi)
+        end
         @inbounds for i in eachindex(out)
-            out[i] = round(T, clamp(fbuf[i], lo, hi))
+            # unsafe_trunc() is safe after the clamp, and unlike round(T, x)
+            # it lets the loop vectorize
+            out[i] = unsafe_trunc(T, round(clamp(fbuf[i], lo, hi)))
         end
     end
     return out
