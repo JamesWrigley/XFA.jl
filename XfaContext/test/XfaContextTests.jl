@@ -526,6 +526,26 @@ end
     @test result.subvariables["foo.moving_avg.mean"] == VariableData(; tid=0, name="foo.moving_avg.mean", data=2.0,
                                                                      save_mode=Context.SaveMode_Last)
 
+    # Nested subvariable dependencies resolve to their parent variable
+    ctx = Context.load_from_string("""
+    using Main.PostprocessorLibrary: TestMean
+    @Variable function foo(data -> karabo"foo.bar")
+        @postprocess "double" TestMean()
+        @add_subvariable("double", data .* 2)
+        return data
+    end
+    @Variable function bar(mean -> foo.double.mean)
+        mean
+    end
+    """)
+
+    @test ctx.dag["bar"]["mean"] == subvariable_dependency("foo", "double.mean")
+    @test_throws "any known variable" Context.load_from_string("""
+    @Variable function bar(mean -> nope.double.mean)
+        mean
+    end
+    """)
+
     # Sources must be known subvariables, and only a `name` keyword is supported
     @test_throws "unknown source subvariable" Context.load_from_string("""
     using Main.PostprocessorLibrary: TestMean

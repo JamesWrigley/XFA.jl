@@ -440,6 +440,27 @@ end
 # channel.
 dep_variable_name(dep::Dependency) = dep.kind == DepKind_Subvariable ? dep.parent : dep.name
 
+# A dotted reference is parsed as a subvariable before the variables are known,
+# so it may name a group variable (`group.var`) or have the wrong parent
+# (`var.sub.pp`, `group.var.sub`). Resolve it against the DAG, taking the
+# longest dotted prefix that's a variable as the parent.
+function resolve_subvariable(dep::Dependency, dag, var_name)
+    if haskey(dag, dep.name)
+        return Dependency(dep.name)
+    end
+
+    dot_idx = findlast('.', dep.name)
+    while !isnothing(dot_idx)
+        parent = dep.name[1:dot_idx-1]
+        if haskey(dag, parent)
+            return subvariable_dependency(parent, dep.name[dot_idx+1:end])
+        end
+        dot_idx = findprev('.', dep.name, dot_idx - 1)
+    end
+
+    throw(XfaContextException("Variable '$(var_name)' depends on '$(dep.name)', which doesn't belong to any known variable"))
+end
+
 function find_downstream_neighbours(ctx::ContextState, dep_name, kind::DependencyKind)
     neighbours = Set{String}()
     for (var_name, deps) in ctx.dag
@@ -1655,11 +1676,10 @@ function rewire_dag!(ctx::ContextState)
                     throw(XfaContextException("Parameter '$(dep.parameter)' of group '$(group_name)' is required but wasn't set"))
                 end
                 # A `Dependency("other.var")` value resolves to a subvariable
-                # reference, which load_from_module promotes to the group
-                # variable once all groups are known; here they already are.
-                if resolved isa Dependency && resolved.kind == DepKind_Subvariable &&
-                   haskey(ctx.dag, resolved.name)
-                    resolved = Dependency(resolved.name)
+                # reference, which load_from_module resolves once all groups
+                # are known; here they already are.
+                if resolved isa Dependency && resolved.kind == DepKind_Subvariable
+                    resolved = resolve_subvariable(resolved, ctx.dag, name)
                 end
                 deps[arg_name] = resolved
             end
@@ -1980,12 +2000,11 @@ function load_from_module(ctx_module::Module, exprs::Vector{Expr}; @nospecialize
         end
     end
 
-    # A `foo.bar` dependency is parsed as a subvariable reference, but it may
-    # name a group variable. All the groups are registered by now.
-    for var_deps in values(dag)
+    # All the groups are registered by now
+    for (var_name, var_deps) in dag
         for (arg_name, dep) in var_deps
-            if dep isa Dependency && dep.kind == DepKind_Subvariable && haskey(dag, dep.name)
-                var_deps[arg_name] = Dependency(dep.name)
+            if dep isa Dependency && dep.kind == DepKind_Subvariable
+                var_deps[arg_name] = resolve_subvariable(dep, dag, var_name)
             end
         end
     end
