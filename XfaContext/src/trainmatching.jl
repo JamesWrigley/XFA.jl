@@ -361,26 +361,27 @@ function Base.hash(x::VariableData, h::UInt)
     return h
 end
 
-mutable struct Trainmatcher
-    max_train_latency::Int
+@kwdef mutable struct Trainmatcher
     sources::Set{String}
-    train_data::Dict{Int}
-    latest_trainid::Int
-
-    """
-        Trainmatcher(sources, max_train_latency::Int)
-
-    Create a Trainmatcher object, which tries to match `sources` coming from a
-    Karabo bridge. `sources` is some iterable of `String`'s. The matching is
-    'greedy', which means that if not all sources have been received for a certain
-    train after `max_train_latency` trains, then the incomplete train data will be
-    dropped. A negative `max_train_latency` disables this: incomplete trains are
-    kept indefinitely (used for lossless offline replay).
-    """
-    function Trainmatcher(sources, max_train_latency::Integer=20)
-        new(max_train_latency, Set(sources), Dict{Int, Any}(), -1)
-    end
+    max_train_latency::Int = 20
+    train_data::Dict{Int, Any} = Dict{Int, Any}()
+    matched::Set{Int} = Set{Int}()
+    latest_trainid::Int = -1
 end
+
+"""
+    Trainmatcher(sources, max_train_latency::Int)
+
+Create a Trainmatcher object, which tries to match `sources` coming from a
+Karabo bridge. `sources` is some iterable of `String`'s. The matching is
+'greedy', which means that if not all sources have been received for a certain
+train after `max_train_latency` trains, then the incomplete train data will be
+dropped. A negative `max_train_latency` disables this: incomplete trains are
+kept indefinitely (used for lossless offline replay).
+"""
+Trainmatcher(sources, max_train_latency::Integer=20) = Trainmatcher(; sources=Set{String}(sources), max_train_latency)
+
+is_stale(tm::Trainmatcher, tid) = tm.max_train_latency >= 0 && tm.latest_trainid - tid > tm.max_train_latency
 
 """
     match_train!(matched_trains, dropped_trains, tm::Trainmatcher, variable::VariableData)
@@ -390,6 +391,9 @@ Match `variable` with the trains already in `tm` and write the matched trains to
 than `max_train_latency` are appended to `dropped_trains`. Data for a dropped
 train arriving later is matched afresh (slow devices legitimately send old
 train IDs), so such a train can be dropped more than once.
+
+`missing` data means the source may still arrive in a later message for the
+train, which then waits for it.
 """
 function match_train!(matched_trains::Dict{Int, Any}, dropped_trains::Vector{Int},
                       tm::Trainmatcher, variable::VariableData)
@@ -399,16 +403,27 @@ function match_train!(matched_trains::Dict{Int, Any}, dropped_trains::Vector{Int
 
     # Update cached data
     tm.latest_trainid = max(tm.latest_trainid, variable.tid)
-    if !haskey(tm.train_data, variable.tid)
-        tm.train_data[variable.tid] = Dict{String, Any}()
+    filter!(tid -> !is_stale(tm, tid), tm.matched)
+    if ismissing(variable.data)
+        # Don't reopen a train that was already matched from another message
+        if variable.tid ∉ tm.matched && !is_stale(tm, variable.tid) && !haskey(tm.train_data, variable.tid)
+            tm.train_data[variable.tid] = Dict{String, Any}()
+        end
+    else
+        if !haskey(tm.train_data, variable.tid)
+            tm.train_data[variable.tid] = Dict{String, Any}()
+        end
+        tm.train_data[variable.tid][variable.name] = variable
     end
-    tm.train_data[variable.tid][variable.name] = variable
 
     # Pop trains that are too old, or fully matched
     for tid in collect(keys(tm.train_data))
         if issetequal(tm.sources, keys(tm.train_data[tid]))
             matched_trains[tid] = pop!(tm.train_data, tid)
-        elseif tm.max_train_latency >= 0 && tm.latest_trainid - tid > tm.max_train_latency
+            if tm.max_train_latency >= 0
+                push!(tm.matched, tid)
+            end
+        elseif is_stale(tm, tid)
             pop!(tm.train_data, tid)
             push!(dropped_trains, tid)
         end

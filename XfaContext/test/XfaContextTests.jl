@@ -192,6 +192,15 @@ end
     @test isempty(Context.match_train!(matched, dropped, tm, VariableData(1, "foo.baz", 1)))
     @test dropped == [1, 1]
     @test length(Context.match_train!(matched, dropped, tm, VariableData(3, "foo.baz", 1))) == 1
+
+    # A missing source waits for another message with the train, and doesn't
+    # reopen the train once it's matched.
+    tm = Context.Trainmatcher(["foo.bar", "foo.baz"], 1)
+    @test isempty(Context.match_train(tm, VariableData(1, "foo.bar", 1)))
+    @test isempty(Context.match_train(tm, VariableData(1, "foo.baz", missing)))
+    @test length(Context.match_train(tm, VariableData(1, "foo.baz", 2))) == 1
+    @test isempty(Context.match_train(tm, VariableData(1, "foo.bar", missing)))
+    @test isempty(tm.train_data)
 end
 
 @testset "Plot specs" begin
@@ -1779,6 +1788,23 @@ end
         end
         @test take!(ctx.stream_output) == VariableData(; tid=0, name="motor1", data=1, timestamp=100.5)
         @test take!(ctx.stream_output) == VariableData(; tid=0, name="bar", data=3, timestamp=100.5)
+
+        # A train split over several messages is matched across them
+        ctx = Context.load_from_string("""
+        @Input function input(::Context.MockInput, output)
+            put!(output, (0, nothing, Dict("motor1" => Dict("pos" => 1))))
+            put!(output, (0, nothing, Dict("motor2" => Dict("pos" => 2))))
+        end
+        x = Context.MockInput()
+
+        @Variable function bar(motor1 -> karabo"motor1.pos", motor2 -> karabo"motor2.pos")
+            return motor1 + motor2
+        end
+        """)
+        Context.run(ctx) do
+            @test timedwait(() -> isready(ctx.stream_output), 5) == :ok
+        end
+        @test take!(ctx.stream_output) == VariableData(0, "bar", 3)
 
         # Variables that throw shouldn't cause execution of the other variables to
         # fail.

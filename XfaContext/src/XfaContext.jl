@@ -946,7 +946,7 @@ function stream_input(ctx, name, channel, downstream_neighbours, rates, monitors
     end
 end
 
-function stream_external_dependency(name, input_neighbour, downstream_neighbours)
+function stream_external_dependency(name, input_neighbour, downstream_neighbours, offline::Bool)
     channel = input_neighbour.channel
 
     dep = karabo_dependency(name)
@@ -955,9 +955,12 @@ function stream_external_dependency(name, input_neighbour, downstream_neighbours
     try
         while isopen(channel) || isready(channel)
             input = take!(channel)
-            data = nothing
+            # Online inputs may split a train over several messages, so an
+            # absent source may still arrive in another one.
+            data = offline ? nothing : missing
 
             if haskey(input.data, dep.source)
+                data = nothing
                 source_data = input.data[dep.source]
                 if haskey(source_data, dep.property)
                     data = input.data[dep.source][dep.property]
@@ -1449,7 +1452,7 @@ function start_pipeline(ctx::ContextState; offline::Bool=false, input_buffer_siz
         end
         ctx.external_dependency_channels[dep_name] = downstream_neighbours
 
-        ctx.external_dependency_tasks[dep_name] = Threads.@spawn :samepool @with Meta.name => dep_name stream_external_dependency(dep_name, input_neighbour, downstream_neighbours)
+        ctx.external_dependency_tasks[dep_name] = Threads.@spawn :samepool @with Meta.name => dep_name stream_external_dependency(dep_name, input_neighbour, downstream_neighbours, offline)
         errormonitor(ctx.external_dependency_tasks[dep_name])
     end
 
