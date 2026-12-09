@@ -732,7 +732,7 @@ end
 
 function ContextEditor()
     editor = TextEditor()
-    cte.SetLanguage(editor, cte.Language_Julia())
+    cte.SetLanguage(editor, cte.LookupLanguage("Julia"))
     cte.SetPalette(editor, cte.GetDarkPalette())
     cte.SetShowWhitespacesEnabled(editor, false)
     cte.SetInsertSpacesOnTabs(editor, true)
