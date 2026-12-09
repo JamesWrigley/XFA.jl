@@ -1023,15 +1023,16 @@ function apply_metadata!(store, variable::VariableData)
     store.plot_specs = variable.plot_specs
 
     # Use explicit labels if provided, otherwise derive from DimArray or data type.
-    # For 2D DimArrays the heatmap maps dim 1 → Y (rows) and dim 2 → X (cols).
+    # For 2D+ DimArrays the heatmap maps dim 1 → Y (rows) and dim 2 → X (cols),
+    # higher dims are sliced.
     store.xlabel = if !isnothing(variable.xlabel)
         variable.xlabel
-    elseif data isa DimMatrix
+    elseif data isa DimArray && ndims(data) >= 2
         DD.label(DD.dims(data)[2])
     elseif data isa DimArray
         DD.label(DD.dims(data)[1])
     elseif data isa CompressedArray && !isnothing(data.dims)
-        string(length(data.shape) == 2 ? data.dims.dim_names[2] : data.dims.dim_names[1])
+        string(length(data.shape) >= 2 ? data.dims.dim_names[2] : data.dims.dim_names[1])
     elseif data isa Number
         "trainId"
     else
@@ -1039,12 +1040,12 @@ function apply_metadata!(store, variable::VariableData)
     end
     store.ylabel = if !isnothing(variable.ylabel)
         variable.ylabel
-    elseif data isa DimMatrix
+    elseif data isa DimArray && ndims(data) >= 2
         DD.label(DD.dims(data)[1])
     elseif data isa DimArray
         DD.label(data)
     elseif data isa CompressedArray && !isnothing(data.dims)
-        length(data.shape) == 2 ? string(data.dims.dim_names[1]) : data.dims.name
+        length(data.shape) >= 2 ? string(data.dims.dim_names[1]) : data.dims.name
     else
         ""
     end

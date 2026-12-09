@@ -1943,11 +1943,40 @@ end
 
 # The store a view draws `name` from, nothing if there's nothing to draw yet.
 function view_store(view::SpecView, name)
-    if haskey(view.snapshots, name)
-        view.snapshots[name]
+    store = haskey(view.snapshots, name) ? view.snapshots[name] : source_store(view.source, name)
+    slice_store(view, store)
+end
+
+# `store` with an array of more than two dims sliced down to a matrix at the
+# view's slider positions.
+function slice_store(view::SpecView, store)
+    if isnothing(store) || !(store.data isa AbstractArray) || ndims(store.data) <= 2
+        store
     else
-        source_store(view.source, name)
+        data = store.data
+        @set store.data = @view data[:, :, slice_indices(view, data)...]
     end
+end
+
+# The slider positions for `data`, clamped to its size. A dim without a slider
+# yet is at its first index.
+function slice_indices(view::SpecView, data)
+    ntuple(ndims(data) - 2) do d
+        i = d <= length(view.slice) ? Int(view.slice[d]) : 1
+        clamp(i, 1, size(data, d + 2))
+    end
+end
+
+# The first array of more than two dims the view draws, which its sliders slice.
+function sliced_array(view::SpecView)
+    for layer in view.layers
+        store = source_store(view.source, layer.spec.data)
+        if isempty(layer.spec.lookups) && !isnothing(store) && store.data isa AbstractArray &&
+           ndims(store.data) > 2
+            return store.data
+        end
+    end
+    return nothing
 end
 
 source_store(::SpecSource, name) = get(state[].client.variable_data, name, nothing)
@@ -2190,7 +2219,7 @@ function data_label(view::SpecView, layer::LayerSpec, channel::ChannelDef)
     paired = !isempty(layer.lookups)
     i = findfirst(lookup -> lookup.as == channel.field, layer.lookups)
     name = isnothing(i) ? layer.data : layer.lookups[i].dataset
-    store = source_store(view.source, name)
+    store = slice_store(view, source_store(view.source, name))
     if isnothing(store) || store.data isa ArrayMetadata
         ""
     elseif paired
@@ -2244,9 +2273,10 @@ function refresh_spec!(view::SpecView, plot::Plot, source::DefaultSpec)
     store = get(state[].client.variable_data, source.variable, nothing)
     if isnothing(store) || store.data isa ArrayMetadata
         "Waiting for data: $(source.variable)"
-    elseif ndims(store.data) > 2
+    elseif ndims(store.data) > 4
         "$(source.variable): unsupported data shape $(typeof(store.data))"
     else
+        store = slice_store(view, store)
         key = (default_spec_key(store), displayed_parameters(source.variable))
         if key != view.spec_key
             spec = default_spec(source.variable, store)
@@ -2305,11 +2335,11 @@ function refresh_spec!(view::SpecView, plot::Plot, source::RecordSpec)
         "$(source.name): $(source.error)"
     elseif isnothing(store)
         "Fetching record: $(source.name)"
-    elseif ndims(store.data) > 2
+    elseif ndims(store.data) > 4
         "$(source.name): unsupported data shape $(typeof(store.data))"
     else
         if isnothing(view.spec)
-            set_spec!(view, plot, default_spec(source.name, store))
+            set_spec!(view, plot, default_spec(source.name, slice_store(view, store)))
         end
         nothing
     end
@@ -2323,6 +2353,11 @@ function prepare!(view::SpecView, plot::Plot, updated_variables)
         message = refresh_spec!(view, plot, view.source)
         if isnothing(message)
             updated = sync_arrays!(view, state[].client.variable_data, updated_variables)
+            # A moved slider redraws the view as if its data had updated
+            if view.slice != view.shown_slice
+                updated = merge(updated, Dict(layer.spec.data => Set{Int}() for layer in view.layers))
+                copy!(view.shown_slice, view.slice)
+            end
             update_time_axis!(view)
             frames = PlotType[]
             for layer in view.layers
@@ -2545,6 +2580,24 @@ function bottom_controls(view::SpecView)
                     view.resolution_touched[d] = true
                 end
             end
+        end
+    end
+
+    # One slider per dim past the second of a sliced array
+    data = sliced_array(view)
+    if !isnothing(data)
+        while length(view.slice) < ndims(data) - 2
+            push!(view.slice, 1)
+        end
+        for d in 3:ndims(data)
+            # Follow the array if it shrank
+            view.slice[d - 2] = clamp(view.slice[d - 2], 1, size(data, d))
+            label = data isa DimArray ? string(DD.name(DD.dims(data, d))) : "dim $(d)"
+            ig.SameLine()
+            ig.SetNextItemWidth(135)
+            ig.SliderInt("$(label)##slice-$(d)-$(id)", Ref(view.slice, d - 2), 1, size(data, d), "%d",
+                         ig.ImGuiSliderFlags_AlwaysClamp)
+            ig.SetItemTooltip("Ctrl+click to type an index")
         end
     end
 

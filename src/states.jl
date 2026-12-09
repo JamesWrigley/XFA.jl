@@ -362,6 +362,10 @@ end
     const pending_roi_updates::Dict{String, AbstractROI} = Dict{String, AbstractROI}()
     # Array variables drawn from copies instead of the live stores, see sync_arrays!
     const snapshots::Dict{String, Maybe{VariableStore}} = Dict{String, Maybe{VariableStore}}()
+    # Slider positions along the dims past the second of arrays with more than
+    # two, see slice_store. `shown_slice` is the slice last drawn.
+    const slice::Vector{Cint} = Cint[]
+    const shown_slice::Vector{Cint} = Cint[]
     shown_tid::Int = -1
     # Only every `update_every`'th matched train is shown
     const update_every::Ref{Cint} = Ref(Cint(1))

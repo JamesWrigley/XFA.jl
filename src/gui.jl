@@ -31,7 +31,7 @@ include("states.jl")
 include("imgui_helpers.jl")
 
 using NaNStatistics: nanpctile
-using DimensionalData: DimensionalData as DD, DimVector, DimMatrix, DimArray, At, lookup
+using DimensionalData: DimensionalData as DD, DimVector, DimArray, At, lookup
 include("plot_spec.jl")
 include("plotting.jl")
 
@@ -533,11 +533,11 @@ function variable_ndims(name)
 end
 
 # Plot button that's disabled with a tooltip when the variable has more than
-# two dimensions. Returns true on click. `button` is the imgui button function
+# four dimensions. Returns true on click. `button` is the imgui button function
 # to use (e.g. ig.Button or ig.SmallButton).
 function plot_button(label, name; button=ig.Button)
     nd = variable_ndims(name)
-    too_many_dims = !isnothing(nd) && nd > 2
+    too_many_dims = !isnothing(nd) && nd > 4
 
     if too_many_dims
         ig.BeginDisabled()
@@ -548,7 +548,7 @@ function plot_button(label, name; button=ig.Button)
     if too_many_dims
         ig.EndDisabled()
         if ig.IsItemHovered(ig.ImGuiHoveredFlags_AllowWhenDisabled)
-            node_tooltip("Plotting arrays with more than 2 dimensions is not supported")
+            node_tooltip("Plotting arrays with more than 4 dimensions is not supported")
         end
     end
 
@@ -2679,12 +2679,6 @@ const ICON_EXCLUDE_RANGES = ig.ImWchar[0x1, 0xdfff, 0xf900, 0x10ffff, 0]
 
 """Start the XFA GUI."""
 function main(; test_engine=nothing, fps_limit=nothing, memory_log=false)
-    # The libXcursor JLL has a build-sandbox icon path baked in, so we need to
-    # point it at the system.
-    if !haskey(ENV, "XCURSOR_PATH")
-        ENV["XCURSOR_PATH"] = "~/.icons:/usr/share/icons:/usr/share/pixmaps"
-    end
-
     # Append the logs to gui.log
     mkpath(config_dir())
     log_file = Filesystem.open(joinpath(config_dir(), "gui.log"), JL_O_WRONLY | JL_O_CREAT | JL_O_APPEND, 0o644)
