@@ -182,16 +182,22 @@ end
     @test Set(keys(matched_trains[1])) == Set(["foo.bar", "foo.baz"])
 
     # Test the max train latency. A stale train is dropped and reported, and
-    # late data for it is matched afresh rather than ignored.
+    # late data for it is matched afresh rather than ignored. A source whose
+    # train IDs lag behind extends the latency by its lag, so its later data
+    # still matches.
     tm = Context.Trainmatcher(["foo.bar", "foo.baz"], 1)
     matched = Dict{Int, Any}()
     dropped = Int[]
-    @test isempty(Context.match_train!(matched, dropped, tm, VariableData(1, "foo.bar", 1)))
-    @test isempty(Context.match_train!(matched, dropped, tm, VariableData(3, "foo.bar", 1)))
-    @test dropped == [1]
-    @test isempty(Context.match_train!(matched, dropped, tm, VariableData(1, "foo.baz", 1)))
-    @test dropped == [1, 1]
-    @test length(Context.match_train!(matched, dropped, tm, VariableData(3, "foo.baz", 1))) == 1
+    for tid in 1:4
+        Context.match_train!(matched, dropped, tm, VariableData(tid, "foo.bar", 1))
+    end
+    @test dropped == [1, 2]
+    Context.match_train!(matched, dropped, tm, VariableData(1, "foo.baz", 1))
+    for tid in 5:6
+        Context.match_train!(matched, dropped, tm, VariableData(tid, "foo.bar", 1))
+    end
+    @test dropped == [1, 2, 1]
+    @test only(keys(Context.match_train!(matched, dropped, tm, VariableData(3, "foo.baz", 1)))) == 3
 
     # A missing source waits for another message with the train, and doesn't
     # reopen the train once it's matched.

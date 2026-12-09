@@ -367,6 +367,7 @@ end
     train_data::Dict{Int, Any} = Dict{Int, Any}()
     matched::Set{Int} = Set{Int}()
     latest_trainid::Int = -1
+    source_lags::Dict{String, Int} = Dict{String, Int}()
 end
 
 """
@@ -376,12 +377,21 @@ Create a Trainmatcher object, which tries to match `sources` coming from a
 Karabo bridge. `sources` is some iterable of `String`'s. The matching is
 'greedy', which means that if not all sources have been received for a certain
 train after `max_train_latency` trains, then the incomplete train data will be
-dropped. A negative `max_train_latency` disables this: incomplete trains are
-kept indefinitely (used for lossless offline replay).
+dropped. Sources whose train IDs lag behind the others extend that by their
+lag, so slow devices sending old train IDs can still be matched. A negative
+`max_train_latency` disables this: incomplete trains are kept indefinitely
+(used for lossless offline replay).
 """
 Trainmatcher(sources, max_train_latency::Integer=20) = Trainmatcher(; sources=Set{String}(sources), max_train_latency)
 
-is_stale(tm::Trainmatcher, tid) = tm.max_train_latency >= 0 && tm.latest_trainid - tid > tm.max_train_latency
+function is_stale(tm::Trainmatcher, tid)
+    if tm.max_train_latency < 0
+        return false
+    else
+        max_lag = maximum(values(tm.source_lags); init=0)
+        return tm.latest_trainid - tid > tm.max_train_latency + max_lag
+    end
+end
 
 """
     match_train!(matched_trains, dropped_trains, tm::Trainmatcher, variable::VariableData)
@@ -410,6 +420,7 @@ function match_train!(matched_trains::Dict{Int, Any}, dropped_trains::Vector{Int
             tm.train_data[variable.tid] = Dict{String, Any}()
         end
     else
+        tm.source_lags[variable.name] = tm.latest_trainid - variable.tid
         if !haskey(tm.train_data, variable.tid)
             tm.train_data[variable.tid] = Dict{String, Any}()
         end
