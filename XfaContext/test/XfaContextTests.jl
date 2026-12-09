@@ -55,6 +55,34 @@ end
 
 Context.release!(feeder::RecordingFeeder, tid) = push!(feeder.released, tid)
 
+# Call `f(db)` with a new DAMNIT database in `dir` for one run, behind a mock
+# Kafka broker
+function with_damnit_db(f, dir, proposal, run)
+    pywith(broker_test_context(joinpath(dir, "kafka.sqlite"))) do broker
+        # Python doesn't see changes to ENV after it starts
+        environ["AMORE_BROKER"] = broker.address
+        db = DamnitDB.from_dir(dir; create=true)
+        try
+            db.metameta["proposal"] = proposal
+            # The API only lists runs with a start time
+            db.ensure_run(proposal, run; start_time=time())
+            f(db)
+        finally
+            db.close()
+            environ.pop("AMORE_BROKER")
+        end
+    end
+end
+
+function combine_submission()
+    combiner = FileSubmissionProcessor(; consumer_config=pydict(; auto_offset_reset="earliest"))
+    try
+        combiner.handle_one_message()
+    finally
+        combiner.shutdown()
+    end
+end
+
 # Helper module that defines variables for reference tests, defined in
 # Main so that load_from_string's context modules can access it.
 @eval Main module VariableLibrary
@@ -826,42 +854,24 @@ end
 
     @testset "submit_damnit" begin
         mktempdir() do dir
-            pywith(broker_test_context(joinpath(dir, "kafka.sqlite"))) do broker
-                # Python doesn't see changes to ENV after it starts
-                environ["AMORE_BROKER"] = broker.address
-                db = DamnitDB.from_dir(dir; create=true)
-                try
-                    db.metameta["proposal"] = 1234
-                    # The API only lists runs with a start time
-                    db.ensure_run(1234, 5; start_time=time())
+            with_damnit_db(dir, 1234, 5) do db
+                foo = DimArray([1 2 3; 4 5 6], (Dim{:energy}([1.0, 2.0]), Dim{:trainId}([10, 11, 12])); name=:foo)
+                values = Dict("foo" => foo, "avg" => zeros(2, 3), "bar" => 6.0)
+                Context.submit_damnit(1234, 5, values, Dict("baz" => ErrorException("oops"));
+                                      provenance="xfa-offline", damnit_dir=dir)
+                combine_submission()
 
-                    foo = DimArray([1 2 3; 4 5 6], (Dim{:energy}([1.0, 2.0]), Dim{:trainId}([10, 11, 12])); name=:foo)
-                    values = Dict("foo" => foo, "avg" => zeros(2, 3), "bar" => 6.0)
-                    Context.submit_damnit(1234, 5, values, Dict("baz" => ErrorException("oops"));
-                                          provenance="xfa-offline", damnit_dir=dir)
+                run = Damnit(dir)[5]
+                foo_read = pyconvert(DimArray, run["foo"].read())
+                @test foo_read == foo
+                @test lookup(foo_read, :energy) == lookup(foo, :energy)
+                @test lookup(foo_read, :trainId) == lookup(foo, :trainId)
+                # Plain arrays are transposed like DimArrays
+                @test pyconvert(Tuple{Int, Int}, run["avg"].read().shape) == (3, 2)
+                @test pyconvert(Float64, run["bar"].read()) == values["bar"]
 
-                    combiner = FileSubmissionProcessor(; consumer_config=pydict(; auto_offset_reset="earliest"))
-                    try
-                        combiner.handle_one_message()
-                    finally
-                        combiner.shutdown()
-                    end
-
-                    run = Damnit(dir)[5]
-                    foo_read = pyconvert(DimArray, run["foo"].read())
-                    @test foo_read == foo
-                    @test lookup(foo_read, :energy) == lookup(foo, :energy)
-                    @test lookup(foo_read, :trainId) == lookup(foo, :trainId)
-                    # Plain arrays are transposed like DimArrays
-                    @test pyconvert(Tuple{Int, Int}, run["avg"].read().shape) == (3, 2)
-                    @test pyconvert(Float64, run["bar"].read()) == values["bar"]
-
-                    attrs = db.conn.execute("SELECT attributes FROM run_variables WHERE name='baz'").fetchone()[0]
-                    @test pyconvert(String, json.loads(attrs)["error"]) == "oops"
-                finally
-                    db.close()
-                    environ.pop("AMORE_BROKER")
-                end
+                attrs = db.conn.execute("SELECT attributes FROM run_variables WHERE name='baz'").fetchone()[0]
+                @test pyconvert(String, json.loads(attrs)["error"]) == "oops"
             end
         end
     end
@@ -2856,6 +2866,12 @@ end
         @Variable function motors(x -> karabo"SPB_IRU/MDL/SCANTOOL.motorIds")
             x isa AbstractVector{String} ? join(x, ",") : "not strings"
         end
+
+        @Variable function runno(x -> itime)
+            return Context.Meta.run_number[]
+        end
+
+        const DAMNIT_VARIABLES = ["runno", "double" => :last]
         """)
 
         mktempdir() do dir
@@ -2929,6 +2945,21 @@ end
             @test keyset(r) == Set(["itime"])
             @test length(r["itime"]) == 100
 
+            # The run number comes from the run's metadata
+            @test all(==(9015), Context.run(ctx, dc; select=["runno"])["runno"])
+            mktempdir() do damnit_dir
+                with_damnit_db(damnit_dir, 700000, 9015) do db
+                    r = Context.run(ctx, dc; damnit=damnit_dir)
+                    @test keyset(r) == Set(["runno", "double"])
+                    @test r["double"] == 30
+                    combine_submission()
+
+                    run = Damnit(damnit_dir)[9015]
+                    @test pyconvert(DimArray, run["runno"].read()) == r["runno"]
+                    @test pyconvert(Int, run["double"].read()) == 30
+                end
+            end
+
             # Sources are resolved before the run is streamed. The example run
             # has no device classes, so the device is set explicitly.
             resolved = Context.load_from_string(raw"""
@@ -2946,6 +2977,7 @@ end
             t = Timing(; device=KaraboDevice("", "SPB_IRU_AGIPD1M1/MDL/FPGA_COMP"))
             """)
             @test all(==(15), Context.run(resolved, dc)["t.itime"])
+            @test_throws "doesn't define DAMNIT_VARIABLES" Context.run(resolved, dc; damnit=true)
 
             devices = Context.data_collection_devices(dc)
             @test ("SPB_IRU_AGIPD1M1/MDL/FPGA_COMP", "") in devices

@@ -198,20 +198,27 @@ end
 # Shared driver for both `run` methods. Given a prepared `plan`, the matched
 # train ids and an `input_feeder` (called with a channel to push `(tid, timestamp, data)`
 # per train, and `release!`d once a train is done), wire the single "offline"
-# input, run the streaming pipeline to completion and collect the per-train
-# results.
-function run_offline_plan(plan::ContextState, matched_tids, input_feeder)
+# input, run the streaming pipeline to completion and return the recorded
+# `saved_outputs` (every output per train if `nothing`). `run_id` is the run's
+# `(proposal, run)`, if known.
+function run_offline_plan(plan::ContextState, matched_tids, input_feeder;
+                          saved_outputs=nothing, run_id=nothing)
     plan.matched_tids = matched_tids
     plan.input_feeder = input_feeder
     plan.inputs = Dict{String, Any}("offline" => OrderedDict{Any, Any}())
     plan.dep_to_input = build_dep_routing(plan)
 
-    # Every output is recorded per train, in a run without boundaries that's
-    # never finalised.
-    plan.saved_outputs = Dict{String, Maybe{SaveMode}}(name => SaveMode_PerTrain for name in output_names(plan))
+    # Recorded in a session without boundaries that's never finalised
+    plan.saved_outputs = if isnothing(saved_outputs)
+        Dict{String, Maybe{SaveMode}}(name => SaveMode_PerTrain for name in output_names(plan))
+    else
+        saved_outputs
+    end
     plan.damnit_enabled[] = true
-    session = RunSession(; proposal=0, run=0, first_tid=-1)
+    proposal, run = something(run_id, (-1, -1))
+    session = RunSession(; proposal, run, first_tid=-1)
     plan.run_session = Base.Lockable(Ref{Maybe{RunSession}}(session))
+    Threads.atomic_xchg!(plan.run_bounds, RunBounds(session))
 
     start_pipeline(plan; offline=true)
     try
@@ -221,7 +228,7 @@ function run_offline_plan(plan::ContextState, matched_tids, input_feeder)
         stop_pipeline(plan)
     end
 
-    return Dict{String, DD.AbstractDimArray}(name => saved_value(name, buffer) for (name, buffer) in session.buffers)
+    return Dict{String, Any}(name => saved_value(name, buffer) for (name, buffer) in session.buffers)
 end
 
 # Offline replay entry point. `values` maps each external (Karabo) dependency

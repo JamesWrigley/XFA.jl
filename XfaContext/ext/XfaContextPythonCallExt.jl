@@ -3,7 +3,7 @@
 # built on it.
 module XfaContextPythonCallExt
 
-using XfaContext: XfaContext, ContextState, Dependency, external_dependencies,
+using XfaContext: XfaContext as Ctx, ContextState, Dependency, external_dependencies,
     monitored_dependencies, prepare_offline!, run_offline_plan
 using DimensionalData: DimArray
 import DimensionalData as DD
@@ -52,7 +52,7 @@ function label_sources(selection, deps)
     return sources, labels
 end
 
-function XfaContext.open_data_collection(proposal::Integer, run::Integer, directory::AbstractString)
+function Ctx.open_data_collection(proposal::Integer, run::Integer, directory::AbstractString)
     extra_data = pyimport("extra_data")
     if isempty(directory)
         return extra_data.open_run(proposal, run)
@@ -63,7 +63,7 @@ end
 
 # `(device, class_id)` pairs like a webproxy lists devices: instrument sources
 # `DEV:pipe` collapse to their device.
-function XfaContext.data_collection_devices(dc::Py)
+function Ctx.data_collection_devices(dc::Py)
     devices = Dict{String, String}()
     for src in dc.control_sources
         class_id = dc[src].device_class
@@ -76,7 +76,7 @@ function XfaContext.data_collection_devices(dc::Py)
 end
 
 # The proposal and run number from the run's metadata, if it has them
-function XfaContext.data_collection_run(dc::Py)
+function Ctx.data_collection_run(dc::Py)
     meta = dc.run_metadata()
     if pyconvert(Bool, pycontains(meta, "proposalNumber"))
         return pyconvert(Int, meta["proposalNumber"]), pyconvert(Int, meta["runNumber"])
@@ -95,7 +95,7 @@ end
 
 # A Karabo-style schema for a device in the run, in the shape the client's
 # `schema_property_names` parses.
-function XfaContext.data_collection_schema(dc::Py, device::AbstractString)
+function Ctx.data_collection_schema(dc::Py, device::AbstractString)
     schema = Dict{String, Any}()
     if pyconvert(Bool, device in dc.control_sources)
         for key in dc[device].keys(; inc_timestamps=false)
@@ -119,7 +119,7 @@ end
 # Build an assembler from an extra-geom geometry object, the same way as
 # generate_assembly_lut.py: each assembled pixel holds the 0-based C-flat index
 # of the input pixel that landed there (NaN in gaps).
-function XfaContext.AssemblerLUT(geom::Py)
+function Ctx.AssemblerLUT(geom::Py)
     np = pyimport("numpy")
     data_shape = pyconvert(Tuple{Int, Int, Int}, geom.expected_data_shape)
     idx = np.arange(prod(data_shape); dtype=np.float64).reshape(data_shape...)
@@ -134,12 +134,12 @@ function XfaContext.AssemblerLUT(geom::Py)
         end
     end
 
-    return XfaContext.AssemblerLUT(lut, (nx, ny))
+    return Ctx.AssemblerLUT(lut, (nx, ny))
 end
 
 # Only arrays whose raw element type is `T` itself (not e.g. Python objects)
 # can be wrapped as a plain Array.
-function XfaContext.unwrap_python(array::PyArray{T}) where {T}
+function Ctx.unwrap_python(array::PyArray{T}) where {T}
     if PythonCall.Wrap.pyarray_get_R(T) != T
         throw(ArgumentError("Cannot unwrap a PyArray of $T"))
     elseif strides(array) != Base.size_to_strides(1, size(array)...)
@@ -150,28 +150,28 @@ end
 python_backed(array::PyArray) = true
 python_backed(array::AbstractArray) = parent(array) !== array && python_backed(parent(array))
 
-function XfaContext.unwrap_python(array::AbstractArray)
+function Ctx.unwrap_python(array::AbstractArray)
     if python_backed(array)
         throw(ArgumentError("Cannot unwrap a Python-backed $(nameof(typeof(array)))"))
     end
     return array
 end
 
-function XfaContext.unwrap_python(array::SubArray)
+function Ctx.unwrap_python(array::SubArray)
     if python_backed(array)
-        return view(XfaContext.unwrap_python(parent(array)), parentindices(array)...)
+        return view(Ctx.unwrap_python(parent(array)), parentindices(array)...)
     else
         return array
     end
 end
 
-function XfaContext.unwrap_python(value::DimArray)
+function Ctx.unwrap_python(value::DimArray)
     if python_backed(value) || any(dim -> python_backed(parent(DD.lookup(dim))), DD.dims(value))
         dims = map(DD.dims(value)) do dim
             lookup = DD.lookup(dim)
-            DD.rebuild(dim, DD.rebuild(lookup; data=XfaContext.unwrap_python(parent(lookup))))
+            DD.rebuild(dim, DD.rebuild(lookup; data=Ctx.unwrap_python(parent(lookup))))
         end
-        return DD.rebuild(value; data=XfaContext.unwrap_python(parent(value)), dims)
+        return DD.rebuild(value; data=Ctx.unwrap_python(parent(value)), dims)
     else
         return value
     end
@@ -183,7 +183,7 @@ python_fqn(obj::Py) = class_fqn(obj.__class__)
 # numpy arrays are wrapped with their dimensions reversed so the fast axis stays
 # the same, xarray DataArrays become DimArrays, and scalars are converted.
 # Anything else is an error rather than a Python object sent to the GUI.
-function XfaContext.convert_python(x::Py)
+function Ctx.convert_python(x::Py)
     fqn = python_fqn(x)
     if fqn == "numpy.ndarray"
         return PyArray(x.T)
@@ -228,8 +228,8 @@ end
 # Only trains where every (source, property) is present are streamed. Deps
 # missing from the run entirely are dropped, so their variables never run. The
 # streamer reads up to `buffer_slots` chunks of `trains_per_chunk` trains ahead.
-function XfaContext.open_stream(dc::Py, deps::Vector{Dependency}, monitored::Vector{Dependency}=Dependency[];
-                                trains_per_chunk=16, buffer_slots=16)
+function Ctx.open_stream(dc::Py, deps::Vector{Dependency}, monitored::Vector{Dependency}=Dependency[];
+                         trains_per_chunk=16, buffer_slots=16)
     absent = filter(dep -> !has_key_data(dc, dep), deps)
     if !isempty(absent)
         @warn "Some dependencies aren't in the run, skipping them" deps=[dep.name for dep in absent]
@@ -291,7 +291,7 @@ end
 # channel is closed, at most `rate[]` trains per second (read per train, so it
 # can change live). The iterator's fd is only a (possibly spurious) wake-up
 # call, so after each one every ready train is drained.
-function XfaContext.feed!(stream::TrainStream, channel, rate=Ref(Inf))
+function Ctx.feed!(stream::TrainStream, channel, rate=Ref(Inf))
     next = time()
     if isnothing(stream.iterator)
         for tid in stream.train_ids
@@ -342,9 +342,9 @@ function XfaContext.feed!(stream::TrainStream, channel, rate=Ref(Inf))
 end
 
 # Called as the offline runner's input feeder
-(stream::TrainStream)(channel) = XfaContext.feed!(stream, channel)
+(stream::TrainStream)(channel) = Ctx.feed!(stream, channel)
 
-function XfaContext.release!(stream::TrainStream, tid::Integer)
+function Ctx.release!(stream::TrainStream, tid::Integer)
     if !isnothing(stream.iterator)
         td = @lock stream.pending pop!(stream.pending[], tid)
         stream.iterator.done(td)
@@ -372,31 +372,56 @@ function is_data_collection(dc)
     return pyisinstance(dc, extra_data.DataCollection)
 end
 
-function XfaContext.run(ctx::ContextState, dc::Py;
-                        select=String[], override=Dict{String, Any}(),
-                        trains_per_chunk=16, buffer_slots=16)
+# Without `damnit` every output is returned per train. With it only the
+# DAMNIT_VARIABLES are recorded and then submitted to the proposal's DAMNIT, or
+# to the DAMNIT directory `damnit` names. A failed submission throws.
+function Ctx.run(ctx::ContextState, dc::Py;
+                 damnit::Union{Bool, AbstractString}=false, provenance="xfa-offline",
+                 select=damnit == false ? String[] : collect(keys(ctx.saved_outputs)),
+                 override=Dict{String, Any}(), trains_per_chunk=16, buffer_slots=16)
     if !is_data_collection(dc)
         throw(ArgumentError("Expected an extra_data DataCollection, got a $(pytype(dc))"))
     end
 
+    damnit_dir = damnit isa AbstractString ? damnit : nothing
+    damnit = damnit != false
+    run_id = Ctx.data_collection_run(dc)
+    if damnit
+        if isnothing(run_id)
+            throw(ArgumentError("Cannot save to DAMNIT, the run's metadata has no proposal and run number"))
+        elseif isempty(ctx.saved_outputs)
+            throw(ArgumentError("Cannot save to DAMNIT, the context doesn't define DAMNIT_VARIABLES"))
+        end
+    end
+
     plan = copy(ctx)
     prepare_offline!(plan, select, override)
+    saved_outputs = damnit ? ctx.saved_outputs : nothing
 
     # Devices are resolved from the run before picking what to stream, since
     # that can change the dependencies.
-    devices = [XfaContext.SourceInfo("", name, class_id) for (name, class_id) in XfaContext.data_collection_devices(dc)]
-    XfaContext.resolve_all_sources!(plan, devices)
-    XfaContext.rewire_dag!(plan)
+    devices = [Ctx.SourceInfo("", name, class_id) for (name, class_id) in Ctx.data_collection_devices(dc)]
+    Ctx.resolve_all_sources!(plan, devices)
+    Ctx.rewire_dag!(plan)
 
     deps = external_dependencies(plan)
     monitored = intersect(deps, monitored_dependencies(plan))
-    stream = XfaContext.open_stream(dc, deps, monitored; trains_per_chunk, buffer_slots)
+    stream = Ctx.open_stream(dc, deps, monitored; trains_per_chunk, buffer_slots)
 
-    try
-        return run_offline_plan(plan, stream.train_ids, stream)
+    results = try
+        run_offline_plan(plan, stream.train_ids, stream; saved_outputs, run_id)
     finally
         close(stream)
     end
+
+    if damnit
+        proposal, run = run_id
+        values = Dict{String, Any}(Ctx.damnit_name(name) => value for (name, value) in results)
+        Ctx.submit_damnit(proposal, run, values, Dict{String, Exception}(); provenance, damnit_dir)
+        @info "Saved run $(run) of proposal $(proposal) to DAMNIT" n=length(values)
+    end
+
+    return results
 end
 
 # Plain arrays are transposed like DimArrays to keep the fast axis the same
@@ -404,7 +429,7 @@ damnit_value(x::DD.AbstractDimArray) = Py(x; xarray=true)
 damnit_value(x::AbstractArray) = pyimport("numpy").asarray(Py(x)).T
 damnit_value(x) = Py(x)
 
-function XfaContext.submit_damnit(proposal, run, values, errors; provenance, damnit_dir=nothing)
+function Ctx.submit_damnit(proposal, run, values, errors; provenance, damnit_dir=nothing)
     # damnit is optional, so it's only imported when needed
     damnit = pyimport("damnit")
     py_values = pydict(name => damnit_value(value) for (name, value) in values)
