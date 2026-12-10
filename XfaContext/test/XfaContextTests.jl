@@ -703,6 +703,7 @@ end
 
     # Periods become underscores in DAMNIT, so the names mustn't collide
     @test Context.damnit_name("foo.moving_avg") == "foo_moving_avg"
+    @test Context.damnit_title("foo.moving_avg") == "foo/moving_avg"
     @test_throws "would both be saved to DAMNIT as 'foo_fit'" Context.load_from_string("""
     @Variable function foo(data -> karabo"foo.bar")
         @add_subvariable("fit", data)
@@ -856,13 +857,14 @@ end
         mktempdir() do dir
             with_damnit_db(dir, 1234, 5) do db
                 foo = DimArray([1 2 3; 4 5 6], (Dim{:energy}([1.0, 2.0]), Dim{:trainId}([10, 11, 12])); name=:foo)
-                values = Dict("foo" => foo, "avg" => zeros(2, 3), "bar" => 6.0)
+                values = Dict("foo" => ("foo/title", foo), "avg" => zeros(2, 3), "bar" => 6.0)
                 attrs = Dict("xfa_context_path" => "/ctx.jl", "xfa_context" => "@Variable foo() = 1")
                 Context.submit_damnit(1234, 5, values, Dict("baz" => ErrorException("oops"));
                                       provenance="xfa-offline", damnit_dir=dir, attrs)
                 combine_submission()
 
                 run = Damnit(dir)[5]
+                @test pyconvert(String, run["foo"].title) == "foo/title"
                 foo_xr = run["foo"].read()
                 @test pyconvert(String, foo_xr.attrs["xfa_context_path"]) == attrs["xfa_context_path"]
                 @test pyconvert(String, foo_xr.attrs["xfa_context"]) == attrs["xfa_context"]

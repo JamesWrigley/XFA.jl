@@ -416,7 +416,8 @@ function Ctx.run(ctx::ContextState, dc::Py;
 
     if damnit
         proposal, run = run_id
-        values = Dict{String, Any}(Ctx.damnit_name(name) => value for (name, value) in results)
+        values = Dict{String, Any}(Ctx.damnit_name(name) => (Ctx.damnit_title(name), value)
+                                   for (name, value) in results)
         attrs = Dict("xfa_context_path" => ctx.path, "xfa_context" => ctx.code)
         Ctx.submit_damnit(proposal, run, values, Dict{String, Exception}(); provenance, damnit_dir, attrs)
         @info "Saved run $(run) of proposal $(proposal) to DAMNIT" n=length(values)
@@ -433,6 +434,8 @@ function damnit_value(x::DD.AbstractDimArray, attrs)
 end
 damnit_value(x::AbstractArray, attrs) = pyimport("numpy").asarray(Py(x)).T
 damnit_value(x, attrs) = Py(x)
+# A (title, value) tuple sets the variable's title
+damnit_value((title, x)::Tuple{AbstractString, Any}, attrs) = pytuple((title, damnit_value(x, attrs)))
 
 function Ctx.submit_damnit(proposal, run, values, errors; provenance, damnit_dir=nothing,
                            attrs=Dict{String, String}())

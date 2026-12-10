@@ -150,6 +150,7 @@ end
 
 # The name an output is saved under in DAMNIT, which must be an identifier
 damnit_name(name) = replace(name, '.' => '_')
+damnit_title(name) = replace(name, '.' => '/')
 
 # The names of every variable and subvariable of a context
 output_names(ctx) = [collect(keys(ctx.dag)); reduce(vcat, values(ctx.subvariables); init=String[])]
@@ -304,7 +305,8 @@ function finish_run!(ctx)
         Threads.atomic_xchg!(ctx.saving_run, status)
         # A failed submission (e.g. damnit not installed) mustn't take down the pipeline
         try
-            saved = Dict{String, Any}(damnit_name(name) => saved_value(name, buffer) for (name, buffer) in session.buffers)
+            saved = Dict{String, Any}(damnit_name(name) => (damnit_title(name), saved_value(name, buffer))
+                                      for (name, buffer) in session.buffers)
             provenance = ctx.offline ? "xfa-offline" : "xfa-online"
             load_pythoncall()
             @invokelatest submit_damnit(proposal, run, saved, Dict{String, Exception}();
