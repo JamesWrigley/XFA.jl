@@ -64,6 +64,7 @@ function Base.copy(ctx::ContextState)
                  prelude=ctx.prelude,
                  dep_to_input=copy(ctx.dep_to_input),
                  path=ctx.path,
+                 code=ctx.code,
                  on_output=ctx.on_output,
                  on_parameter_changed=ctx.on_parameter_changed,
                  on_displayable_changed=ctx.on_displayable_changed)

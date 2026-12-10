@@ -308,7 +308,8 @@ function finish_run!(ctx)
             provenance = ctx.offline ? "xfa-offline" : "xfa-online"
             load_pythoncall()
             @invokelatest submit_damnit(proposal, run, saved, Dict{String, Exception}();
-                                        provenance, damnit_dir=ctx.damnit_dir)
+                                        provenance, damnit_dir=ctx.damnit_dir,
+                                        attrs=Dict("xfa_context_path" => ctx.path, "xfa_context" => ctx.code))
             @info "Saved run $(run) of proposal $(proposal) to DAMNIT" n=length(saved) size=Base.format_bytes(status.nbytes; binary=false)
         catch ex
             @error "Saving run $(run) of proposal $(proposal) to DAMNIT failed" exception=(ex, catch_backtrace())

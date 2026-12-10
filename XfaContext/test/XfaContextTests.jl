@@ -857,12 +857,16 @@ end
             with_damnit_db(dir, 1234, 5) do db
                 foo = DimArray([1 2 3; 4 5 6], (Dim{:energy}([1.0, 2.0]), Dim{:trainId}([10, 11, 12])); name=:foo)
                 values = Dict("foo" => foo, "avg" => zeros(2, 3), "bar" => 6.0)
+                attrs = Dict("xfa_context_path" => "/ctx.jl", "xfa_context" => "@Variable foo() = 1")
                 Context.submit_damnit(1234, 5, values, Dict("baz" => ErrorException("oops"));
-                                      provenance="xfa-offline", damnit_dir=dir)
+                                      provenance="xfa-offline", damnit_dir=dir, attrs)
                 combine_submission()
 
                 run = Damnit(dir)[5]
-                foo_read = pyconvert(DimArray, run["foo"].read())
+                foo_xr = run["foo"].read()
+                @test pyconvert(String, foo_xr.attrs["xfa_context_path"]) == attrs["xfa_context_path"]
+                @test pyconvert(String, foo_xr.attrs["xfa_context"]) == attrs["xfa_context"]
+                foo_read = pyconvert(DimArray, foo_xr)
                 @test foo_read == foo
                 @test lookup(foo_read, :energy) == lookup(foo, :energy)
                 @test lookup(foo_read, :trainId) == lookup(foo, :trainId)

@@ -244,6 +244,7 @@ end
     pipeline_events::Channel{Symbol} = Channel{Symbol}(Inf)
 
     path::String = ""
+    code::String = ""
 
     damnit_entries::Vector{DamnitEntry} = DamnitEntry[]
     # Outputs to save to DAMNIT, expanded from `damnit_entries`, with their
@@ -1806,7 +1807,9 @@ function load_from_string(ctx_str::AbstractString; @nospecialize(dep_router=Retu
 
     ctx_module = Module(Symbol(:UserContext, gensym()))
     exprs = eval_context(ctx_module, ctx_str, prelude)
-    @invokelatest load_from_module(ctx_module, exprs; dep_router, prelude)
+    ctx = @invokelatest load_from_module(ctx_module, exprs; dep_router, prelude)
+    ctx.code = ctx_str
+    return ctx
 end
 
 function load_from_module(ctx_module::Module, exprs::Vector{Expr}; @nospecialize(dep_router=Returns(nothing)), prelude=Expr[])

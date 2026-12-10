@@ -417,7 +417,8 @@ function Ctx.run(ctx::ContextState, dc::Py;
     if damnit
         proposal, run = run_id
         values = Dict{String, Any}(Ctx.damnit_name(name) => value for (name, value) in results)
-        Ctx.submit_damnit(proposal, run, values, Dict{String, Exception}(); provenance, damnit_dir)
+        attrs = Dict("xfa_context_path" => ctx.path, "xfa_context" => ctx.code)
+        Ctx.submit_damnit(proposal, run, values, Dict{String, Exception}(); provenance, damnit_dir, attrs)
         @info "Saved run $(run) of proposal $(proposal) to DAMNIT" n=length(values)
     end
 
@@ -425,14 +426,19 @@ function Ctx.run(ctx::ContextState, dc::Py;
 end
 
 # Plain arrays are transposed like DimArrays to keep the fast axis the same
-damnit_value(x::DD.AbstractDimArray) = Py(x; xarray=true)
-damnit_value(x::AbstractArray) = pyimport("numpy").asarray(Py(x)).T
-damnit_value(x) = Py(x)
+function damnit_value(x::DD.AbstractDimArray, attrs)
+    da = Py(x; xarray=true)
+    da.attrs.update(pydict(attrs))
+    da
+end
+damnit_value(x::AbstractArray, attrs) = pyimport("numpy").asarray(Py(x)).T
+damnit_value(x, attrs) = Py(x)
 
-function Ctx.submit_damnit(proposal, run, values, errors; provenance, damnit_dir=nothing)
+function Ctx.submit_damnit(proposal, run, values, errors; provenance, damnit_dir=nothing,
+                           attrs=Dict{String, String}())
     # damnit is optional, so it's only imported when needed
     damnit = pyimport("damnit")
-    py_values = pydict(name => damnit_value(value) for (name, value) in values)
+    py_values = pydict(name => damnit_value(value, attrs) for (name, value) in values)
     py_errors = pydict(name => pybuiltins.Exception(sprint(showerror, ex)) for (name, ex) in errors)
     damnit.submit(proposal, run, py_values; provenance, errors=py_errors, damnit_dir)
 end

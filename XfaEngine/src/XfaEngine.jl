@@ -584,8 +584,7 @@ function handle_message(msg::AbstractMessage, state::EngineState, id, request_id
             end
 
             @info "Loaded context file $(path): $(state.ctx)"
-            source = read(path, String)
-            Protocol.server_send(ws, ContextInfo(state.ctx, source); reply_to)
+            Protocol.server_send(ws, ContextInfo(state.ctx, state.ctx.code); reply_to)
 
             # The context itself loaded, so the start failure is reported separately
             if !isnothing(start_error)
