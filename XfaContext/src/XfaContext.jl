@@ -266,9 +266,6 @@ end
     run_nbytes::Threads.Atomic{Int} = Threads.Atomic{Int}(0)
     # The run being submitted to DAMNIT, if any
     saving_run::Threads.Atomic{Maybe{RunStatus}} = Threads.Atomic{Maybe{RunStatus}}(nothing)
-    # Trains past a run's end to wait for before finalising it, since slow
-    # devices deliver late trains
-    run_grace::Int = 20
     # Overrides the proposal's DAMNIT directory, for tests
     damnit_dir::Maybe{String} = nothing
     # Whether the running pipeline is replaying recorded data
@@ -1269,10 +1266,9 @@ function run_post_pipeline(ctx::ContextState, n_variables::Int)
                 delete!(pending, vd.tid)
                 release(vd.tid)
 
-                # An ended run is finalised once a train `run_grace` trains
-                # past its end has cleared.
+                # An ended run is finalised once a train past its end has cleared
                 bounds = ctx.run_bounds[]
-                if !isnothing(bounds) && !isnothing(bounds.last_tid) && vd.tid > bounds.last_tid + ctx.run_grace
+                if !isnothing(bounds) && !isnothing(bounds.last_tid) && vd.tid > bounds.last_tid
                     finish_run!(ctx)
                 end
             else

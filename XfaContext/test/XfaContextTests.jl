@@ -824,13 +824,13 @@ end
         @test Context.run_status(ctx) == Context.RunStatus(1234, 5, 1, sizeof((1234, 5)), false)
     end
 
-    @testset "Grace window" begin
-        # The run ends at train 10 while the stream stays open, so only the
-        # first train past the grace window can finalise it
+    @testset "Online finalisation" begin
+        # The run ends at train 10 while the stream stays open, so the first
+        # train past its end finalises it
         ctx = Context.load_from_string("""
         @Input function input(::Context.MockInput, output)
             Context.begin_run(Context.current_ctx, 1234, 5, 1)
-            for tid in 1:31
+            for tid in 1:12
                 put!(output, (tid, nothing, Dict("foo" => Dict("bar" => 1))))
                 if tid == 10
                     Context.end_run(Context.current_ctx, 1234, 5, 10)
@@ -848,9 +848,10 @@ end
         ctx.on_output = vd -> push!(bounds, ctx.run_bounds[])
 
         Context.run(ctx) do
-            @test timedwait(() -> length(bounds) == 31 && isnothing(ctx.run_bounds[]), 5) == :ok
+            @test timedwait(() -> length(bounds) == 12 && isnothing(ctx.run_bounds[]), 5) == :ok
         end
-        @test bounds[1 + ctx.run_grace + 10] == Context.RunBounds(1234, 5, 1, 10)
+        @test bounds[11] == Context.RunBounds(1234, 5, 1, 10)
+        @test isnothing(bounds[12])
     end
 
     @testset "submit_damnit" begin
