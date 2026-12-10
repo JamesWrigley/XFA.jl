@@ -10,40 +10,40 @@ import DimensionalData as DD
 using FileWatching: FDWatcher
 using PythonCall
 
-# Build the KeyData for a dependency. Control (slow) data is keyed with a
-# `.value` suffix, so fall back to that when the bare property isn't a key of
-# the source.
-function dep_key_data(selection, dep)
-    keys = Set(pyconvert(Vector{String}, selection.keys_for_source(dep.source)))
-    key = dep.property in keys ? dep.property : dep.property * ".value"
-    return selection[pytuple((dep.source, key))]
-end
-
-function has_key_data(dc, dep)
-    if dep.source in dc.all_sources
-        keys = pyconvert(Vector{String}, dc.keys_for_source(dep.source))
-        return dep.property in keys || dep.property * ".value" in keys
-    else
-        return false
+# The (source, key) a dependency reads in the run, or nothing if it's absent.
+# Falls back to `.value` for control data and `:daqOutput` for `:output`.
+function resolve_key(dc, dep)
+    sources = [dep.source]
+    if endswith(dep.source, ":output")
+        push!(sources, chopsuffix(dep.source, ":output") * ":daqOutput")
     end
+
+    for source in sources
+        if source in dc.all_sources
+            keys = pyconvert(Vector{String}, dc.keys_for_source(source))
+            for key in (dep.property, dep.property * ".value")
+                if key in keys
+                    return (source, key)
+                end
+            end
+        end
+    end
+    return nothing
 end
 
-# Label each distinct (source, property) for the streamer, which hands a train's
-# data back as fields of a dataclass, so the labels have to be identifiers
-# rather than dependency names. Returns the sources to stream and the label each
-# dependency reads its data from; two dependencies naming the same data (one of
-# them through a proxy, say) share a label so it's only read once.
-function label_sources(selection, deps)
+# Give each distinct resolved (source, key) an identifier label for the
+# streamer, so dependencies reading the same data share one read.
+function label_sources(selection, deps, resolved)
     sources = pydict()
     labels = Dict{String, Symbol}()
     by_data = Dict{Tuple{String, String}, Symbol}()
 
     for dep in deps
-        data = (dep.source, dep.property)
+        data = resolved[dep.name]
         if !haskey(by_data, data)
             label = Symbol("source_", length(by_data) + 1)
             by_data[data] = label
-            sources[string(label)] = dep_key_data(selection, dep)
+            sources[string(label)] = selection[pytuple(data)]
         end
 
         labels[dep.name] = by_data[data]
@@ -230,7 +230,8 @@ end
 # streamer reads up to `buffer_slots` chunks of `trains_per_chunk` trains ahead.
 function Ctx.open_stream(dc::Py, deps::Vector{Dependency}, monitored::Vector{Dependency}=Dependency[];
                          trains_per_chunk=16, buffer_slots=16)
-    absent = filter(dep -> !has_key_data(dc, dep), deps)
+    resolved = Dict(dep.name => resolve_key(dc, dep) for dep in deps)
+    absent = filter(dep -> isnothing(resolved[dep.name]), deps)
     if !isempty(absent)
         @warn "Some dependencies aren't in the run, skipping them" deps=[dep.name for dep in absent]
         deps = setdiff(deps, absent)
@@ -244,9 +245,9 @@ function Ctx.open_stream(dc::Py, deps::Vector{Dependency}, monitored::Vector{Dep
                            Dict{String, Any}(), Dict{String, Int}())
     end
 
-    selection = dc.select(unique([(dep.source, dep.property) for dep in deps]); require_all=true)
+    selection = dc.select(unique([resolved[dep.name] for dep in deps]); require_all=true)
     train_ids = pyconvert(Vector{Int}, selection.train_ids)
-    sources, labels = label_sources(selection, deps)
+    sources, labels = label_sources(selection, deps, resolved)
     streamer = pyimport("extra_data.export").MemoryStreamer()
     iterator = streamer.event_iterator(sources; trains_per_part=1,
                                        reader_trains_per_chunk=trains_per_chunk,

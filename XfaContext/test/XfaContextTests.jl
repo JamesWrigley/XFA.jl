@@ -2937,6 +2937,8 @@ end
 
         @Variable itime_proxied -> karabo"SPB_IRU_AGIPD1M1/MDL/FPGA_COMP.integrationTime@proxy:output"
 
+        @Variable cam_dims -> karabo"SPB_IRU/CAM/1:output[data.image.dims]"
+
         @Variable absent -> karabo"NOT/A/DEVICE.foo"
 
         @Variable state -> karabo"SPB_IRU/MDL/SCANTOOL.state"
@@ -2955,18 +2957,21 @@ end
         mktempdir() do dir
             pyimport("extra_data.tests.make_examples").make_agipd1m_run(dir)
 
-            # A scantool with string properties, which the mock writer leaves empty
+            # A scantool with string properties, which the mock writer leaves
+            # empty, and a camera that only records `:daqOutput`.
             pyexec("""
             import h5py
             from extra_data.tests.mockdata import write_file
             from extra_data.tests.mockdata.base import DeviceBase
+            from extra_data.tests.mockdata.basler_camera import BaslerCamera
 
             class Scantool(DeviceBase):
                 control_keys = [('state', h5py.string_dtype(), ()),
                                 ('motorIds', h5py.string_dtype(), (2,))]
 
             path = '$(dir)/RAW-R9015-DA01-S00000.h5'
-            write_file(path, [Scantool('SPB_IRU/MDL/SCANTOOL')], ntrains=100, chunksize=1, format_version='1.0')
+            devices = [Scantool('SPB_IRU/MDL/SCANTOOL'), BaslerCamera('SPB_IRU/CAM/1', sensor_size=(4, 3))]
+            write_file(path, devices, ntrains=100, chunksize=1, format_version='1.0')
             with h5py.File(path, 'r+') as f:
                 f['CONTROL/SPB_IRU/MDL/SCANTOOL/state/value'][:] = 'ON'
                 f['CONTROL/SPB_IRU/MDL/SCANTOOL/motorIds/value'][:] = ['m1', 'm2']
@@ -3017,6 +3022,12 @@ end
             r = Context.run(ctx, dc; select=["itime_proxied"])
             @test keyset(r) == Set(["itime_proxied"])
             @test all(==(15), r["itime_proxied"])
+
+            # `:output` channels fall back to `:daqOutput`
+            r = Context.run(ctx, dc; select=["cam_dims"])
+            dims = pyconvert(Matrix{UInt64}, dc["SPB_IRU/CAM/1:daqOutput", "data.image.dims"].ndarray())
+            @test size(r["cam_dims"]) == (2, 100)
+            @test r["cam_dims"] == permutedims(dims)
 
             # Dependencies missing from the run are skipped
             r = @test_logs (:warn, r"aren't in the run") match_mode=:any Context.run(ctx, dc; select=["itime", "absent"])
