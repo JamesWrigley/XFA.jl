@@ -3,7 +3,8 @@ module XfaContext
 export @karabo_str, @Variable, @Input, @Group, @add_subvariable, @display, @get_scratch, Parameter, Callback, tryset, KaraboDevice, SourceInfo,
     Dependency, DependencyKind, DepKind_Variable, DepKind_Subvariable, DepKind_Karabo, DepKind_Group, DepKind_GroupParameter,
     karabo_dependency, subvariable_dependency, group_dependency, group_parameter_dependency,
-    RectROI, LinearROI, IndexSelection, ImageAsLines, Context
+    RectROI, LinearROI, IndexSelection, ImageAsLines, Context,
+    Histogram1D, Mean, Sum, MovingAvg, MovingHistory, Scan, Correlation
 
 # Macro-generated code and context files refer to this module as `Context`. It's
 # exported so `using XfaContext` binds it the way `using XfaEngine.Context` used
@@ -1793,7 +1794,7 @@ function eval_context(ctx_module::Module, ctx_str::AbstractString, prelude::Vect
         using XfaContext.DimensionalData
 
         using XfaContext
-        using XfaContext: VariableData, PlotSpec, LayerSpec, VRule, HRule, ModelOverlay, Parameter, Meta
+        using XfaContext: VariableData, PlotSpec, LayerSpec, VRule, HRule, ModelOverlay, Meta
     end
     @eval ctx_module $init_expr
 
@@ -2261,8 +2262,6 @@ module _InternalPrecompileModule end
 
 @setup_workload begin
     ctx_str = raw"""
-    using XfaContext: Mean
-
     @Input function input(::Context.MockInput, output) end
     mock = Context.MockInput()
 
