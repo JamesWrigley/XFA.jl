@@ -279,97 +279,6 @@ function reset!(seq::BinnedSequence{N, D, M}) where {N, D, M}
     seq.elem_n = zeros(Int, ntuple(_ -> 0, D)...)
 end
 
-## VectorHistory
-
-# Ring buffer storing the history of fixed-size vector data. Each row is one
-# vector of length `size`. It allocates double the requested capacity so
-# `data()` returns a contiguous view without copying, shifting back to the front
-# only when it fills up.
-#
-# With average_window > 1 each push! folds into the running average of the
-# in-progress row, committing it only once average_window pushes accumulate.
-mutable struct VectorHistory{T}
-    const x::Matrix{T}        # (2 * max_len, size) backing store
-    const size::Int           # length of each vector
-    const max_len::Int        # logical capacity
-    const average_window::Int # pushes folded into each committed row
-    idx::Int                  # starting row (1-based)
-    len::Int                  # number of committed vectors
-    cur_count::Int            # pushes accumulated into the in-progress row
-end
-
-function VectorHistory{T}(size::Integer; max_len::Integer=1000,
-                                 average_window::Integer=1) where {T}
-    x = zeros(T, 2 * max_len, size)
-    return VectorHistory{T}(x, size, max_len, average_window, 1, 0, 0)
-end
-
-function VectorHistory(data::AbstractVector; kwargs...)
-    seq = VectorHistory(length(data); kwargs...)
-    push!(seq, data)
-
-    seq
-end
-
-VectorHistory(size::Integer; kwargs...) = VectorHistory{Float64}(size; kwargs...)
-
-Base.length(s::VectorHistory) = s.len
-capacity(s::VectorHistory) = s.max_len
-
-# Contiguous view of all currently stored vectors, one per row.
-data(s::VectorHistory) = @view s.x[s.idx:(s.idx + s.len - 1), :]
-
-Base.getindex(s::VectorHistory, index...) = data(s)[index...]
-
-function Base.push!(s::VectorHistory, item)
-    if length(item) != s.size
-        throw(ArgumentError("Item size $(length(item)) differs from the vector size $(s.size)!"))
-    end
-
-    # Fold the item into the in-progress row (the next, uncommitted slot). The
-    # first push overwrites stale data; later ones update the running average.
-    slot = @view s.x[s.idx + s.len, :]
-    s.cur_count += 1
-    if s.cur_count == 1
-        slot .= item
-    else
-        slot .+= (item .- slot) ./ s.cur_count
-    end
-
-    # Commit the row once the averaging window is full, advancing the ring.
-    if s.cur_count >= s.average_window
-        s.cur_count = 0
-        if s.len < s.max_len
-            s.len += 1
-        else
-            s.idx += 1
-            if s.idx == s.max_len + 1
-                s.idx = 1
-                s.x[1:s.max_len, :] .= s.x[(s.max_len + 1):end, :]
-            end
-        end
-    end
-
-    return s
-end
-
-function Base.append!(s::VectorHistory, items)
-    for item in items
-        push!(s, item)
-    end
-
-    return s
-end
-
-function reset!(s::VectorHistory)
-    s.idx = 1
-    s.len = 0
-    s.cur_count = 0
-    fill!(s.x, 0)
-
-    return s
-end
-
 ## ScanBinner
 
 # Resolution may be given once (applied to every axis) or once per axis.
@@ -409,7 +318,7 @@ mutable struct ScanBinner
     axis_names::NTuple{2, Symbol}
 
     seq::Union{Nothing, BinnedSequence}
-    history::Union{Nothing, VectorHistory{Float64}}
+    history::Union{Nothing, CircularBuffer{Vector{Float64}}}
     coord_history::Vector{CircularBuffer{Float64}}
     value_shape::Tuple{Vararg{Int}}
     value_dims::Tuple
@@ -463,7 +372,7 @@ function Base.push!(sb::ScanBinner, value, positions...;
         sb.value_shape = vshape
         if sb.keep_history
             max_len = clamp(history_budget ÷ (sizeof(Float64) * max(vlen, 1)), 1, 100_000)
-            sb.history = VectorHistory{Float64}(vlen; max_len)
+            sb.history = CircularBuffer{Vector{Float64}}(max_len)
             sb.coord_history = [CircularBuffer{Float64}(max_len) for _ in 1:D]
         end
     end
@@ -473,14 +382,13 @@ function Base.push!(sb::ScanBinner, value, positions...;
         N = length(sb.value_shape)
         sb.seq = scan_binner(N, D, resolve_resolutions(resolutions, D), sb.value_dims; names=sb.axis_names)
         if sb.keep_history
-            rows = data(sb.history)
-            for t in axes(rows, 1)
+            for (t, row) in enumerate(sb.history)
                 coords = ntuple(d -> sb.coord_history[d][t], D)
-                v = N == 0 ? rows[t, 1] : reshape(rows[t, :], sb.value_shape)
+                v = N == 0 ? row[1] : reshape(row, sb.value_shape)
                 append!(sb.seq, coords, v)
             end
-            if length(sb.history) >= capacity(sb.history)
-                @warn "Scan recompute buffer is full; a resolution change only re-bins the most recent $(capacity(sb.history)) trains" maxlog=1
+            if isfull(sb.history)
+                @warn "Scan recompute buffer is full; a resolution change only re-bins the most recent $(length(sb.history)) trains" maxlog=1
             end
         end
         sb.needs_rebin = false
@@ -493,7 +401,7 @@ function Base.push!(sb::ScanBinner, value, positions...;
 
     # Fold this train into the bins and (optionally) the recompute buffer.
     if sb.keep_history
-        push!(sb.history, varr isa AbstractArray ? vec(Float64.(varr)) : (Float64(varr),))
+        push!(sb.history, varr isa AbstractArray ? vec(Float64.(varr)) : [Float64(varr)])
         for d in 1:D
             push!(sb.coord_history[d], coords[d])
         end

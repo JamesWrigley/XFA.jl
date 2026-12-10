@@ -564,6 +564,60 @@ average!(m::MovingAvg, data::DD.AbstractDimArray) = DD.rebuild(data, average!(m,
 # Scalars go through the same buffer as a zero-dimensional array
 average!(m::MovingAvg, data::Number) = average!(m, fill(data))[]
 
+## MovingHistory postprocessor
+
+# Postprocessor keeping the last `n_trains` inputs, stacked oldest first along
+# a trailing `time` dimension. The output is a copy because queued outputs
+# would otherwise see the ring buffer change under them.
+mutable struct MovingHistory <: AbstractPostprocessor
+    n_trains::Parameter{Int}
+    samples::AbstractArray
+    nfilled::Int
+    slot::Int
+    buffer_key::UInt
+end
+
+MovingHistory(; n_trains::Integer=10) = MovingHistory(Parameter(Int(n_trains)), Float64[], 0, 1, UInt(0))
+
+default_name(::MovingHistory) = "history"
+
+# Foldable so the names of `ntuple`-built dims are inferred
+Base.@assume_effects :foldable dim_name(i::Int) = Symbol(:dim_, i)
+
+function (m::MovingHistory)(data)
+    # Scalars go through the same buffer as a zero-dimensional array
+    arr = data isa Number ? fill(data) : data
+    values = arr isa DD.AbstractDimArray ? parent(arr) : arr
+
+    n = m.n_trains[]
+    key = hash((size(values), eltype(values), n))
+    if key != m.buffer_key
+        m.samples = Array{eltype(values)}(undef, size(values)..., n)
+        m.nfilled = 0
+        m.slot = 1
+        m.buffer_key = key
+    end
+
+    buffer = m.samples::Array{eltype(values), ndims(values) + 1}
+    selectdim(buffer, ndims(buffer), m.slot) .= values
+    m.nfilled = min(m.nfilled + 1, n)
+    m.slot = mod1(m.slot + 1, n)
+
+    # The oldest sample is `nfilled` slots back from the next one to be written
+    order = mod1.(m.slot - m.nfilled .+ (0:m.nfilled - 1), n)
+    samples = buffer[ntuple(_ -> Colon(), ndims(values))..., order]
+
+    # The buffers hold plain values, so the output carries the latest input's lookups
+    dims = if arr isa DD.AbstractDimArray
+        DD.dims(arr)
+    else
+        ntuple(i -> DD.Dim{dim_name(i)}(Base.OneTo(size(arr, i))), Val(ndims(arr)))
+    end
+
+    result = DD.DimArray(samples, (dims..., DD.Dim{:time}(1:m.nfilled)))
+    return VariableData(result; fixed_aspect=false, save_mode=SaveMode_Last)
+end
+
 ## Scan postprocessor
 
 # Bins its source by the position of a scanned motor (see `ScanBinner`). In

@@ -2415,30 +2415,25 @@ end
         @test Context.center_of_mass(m) == (3.0, 2.0)
     end
 
-    @testset "VectorHistory" begin
-        s = Context.VectorHistory(2; max_len=3)
-        @test Context.capacity(s) == 3
-        @test length(s) == 0
+    @testset "MovingHistory" begin
+        history(m, x) = m(x).data
 
-        for i in 1:5
-            push!(s, [i, 10i])
-        end
-        # Only the last max_len vectors are retained, in order, as a view.
-        @test length(s) == 3
-        @test Context.data(s) == [3 30; 4 40; 5 50]
-        @test s[3, :] == [5, 50]
+        # Only filled trains are output, oldest first, as copies of the ring
+        m = Context.MovingHistory(; n_trains=2)
+        first = history(m, [1, 2])
+        history(m, [3, 4])
+        out = history(m, [5, 6])
+        @test first == [1; 2;;]
+        @test out == [3 5; 4 6]
+        @test hasdim(out, :time)
 
-        @test_throws ArgumentError push!(s, [1, 2, 3])
-
-        Context.reset!(s)
-        @test length(s) == 0
-        @test isempty(Context.data(s))
-
-        # average_window folds multiple pushes into one committed row.
-        a = Context.VectorHistory(1; max_len=4, average_window=2)
-        append!(a, ([0.0], [10.0], [4.0], [8.0]))
-        @test length(a) == 2
-        @test Context.data(a) == [5.0; 6.0;;]
+        # DimArrays keep their dims, and scalars stack into a vector
+        m = Context.MovingHistory(; n_trains=2)
+        out = history(m, DimArray([1.0, 2.0], (Dim{:energy}([10, 20]),)))
+        @test lookup(out, :energy) == [10, 20]
+        m = Context.MovingHistory(; n_trains=2)
+        history(m, 1.0)
+        @test history(m, 2.0) == [1.0, 2.0]
     end
 
     @testset "BinnedSequence" begin
