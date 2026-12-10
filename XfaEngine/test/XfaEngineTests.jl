@@ -1606,30 +1606,47 @@ end
     @testset "Replace parameter" begin
         source = raw"""
         threshold = Parameter(1.0)
+        scale = Parameter(identity, 1.0)
         m = Mover()
 
         @Variable function foo(x -> karabo"A/B.c")
             @postprocess Histogram1D(nbins=5)
+            @parameter k = 1
+            @parameter offset = Parameter{Int}(; optional=true)
             x
         end
+
+        @Variable bar -> foo
         """
         pps = Dict("foo" => ["foo.histogram"])
+        dag = Dict("foo" => nothing, "bar" => nothing)
 
-        source = edit.replace_parameter(source, "threshold", 2.5, pps)
-        source = edit.replace_parameter(source, "m.motor", karabo"MOTOR.pos", pps)
-        source = edit.replace_parameter(source, "foo.histogram.nbins", 10, pps)
+        # A reference shares foo's definition, so it isn't written
+        @test edit.replace_parameter(source, "bar.k", 2, pps, dag) == source
+
+        source = edit.replace_parameter(source, "threshold", 2.5, pps, dag)
+        source = edit.replace_parameter(source, "scale", 2.0, pps, dag)
+        source = edit.replace_parameter(source, "m.motor", karabo"MOTOR.pos", pps, dag)
+        source = edit.replace_parameter(source, "foo.histogram.nbins", 10, pps, dag)
+        source = edit.replace_parameter(source, "foo.k", 2, pps, dag)
+        source = edit.replace_parameter(source, "foo.offset", 3, pps, dag)
         @test source == raw"""
         threshold = Parameter(2.5)
+        scale = Parameter(identity, 2.0)
         m = Mover(; motor=karabo"MOTOR.pos")
 
         @Variable function foo(x -> karabo"A/B.c")
             @postprocess Histogram1D(nbins=10)
+            @parameter k = 2
+            @parameter offset = Parameter{Int}(; optional=true, value=3)
             x
         end
+
+        @Variable bar -> foo
         """
 
         # Values with no source representation are left out
-        @test_logs (:warn, r"Cannot write") @test edit.replace_parameter(source, "threshold", Dict("a" => 1), pps) == source
+        @test_logs (:warn, r"Cannot write") @test edit.replace_parameter(source, "threshold", Dict("a" => 1), pps, dag) == source
     end
 
     @testset "Set DAMNIT entries" begin

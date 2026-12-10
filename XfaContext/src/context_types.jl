@@ -82,6 +82,10 @@ end
     filter_device_classes::Vector{String} = String[]
 end
 
+# Keep the type parameter through @set, so a parameter's type never changes and
+# an unset one can be rebuilt.
+ConstructionBase.constructorof(::Type{<:Parameter{T}}) where T = Parameter{T}
+
 @enum VariableKind VariableKind_Variable VariableKind_Group VariableKind_Input
 
 # Wire-safe description of an available @Variable/@Group/@Input for the GUI's
@@ -457,6 +461,7 @@ function _variable_reference(new_name, ref_expr, side_effects)
         Context.variable_displays(::typeof($new_name)) = [replace(target, $orig_name_str => $new_name_str; count=1) => param
                                                           for (target, param) in Context.variable_displays($orig_func_expr)]
     end
+    parameters_code = :(Context.variable_parameters(::typeof($new_name)) = Context.variable_parameters($orig_func_expr))
 
     return esc(quote
         function $new_name(args...)
@@ -469,6 +474,7 @@ function _variable_reference(new_name, ref_expr, side_effects)
             $subvars_code
             $postprocessors_code
             $displays_code
+            $parameters_code
         end
     end)
 end
@@ -525,6 +531,26 @@ function _variable(ctx_module, expr, side_effects)
             end
         end
 
+        # Replace each @parameter with a read of the running instance's copy,
+        # keeping the default in a module global for the loader to copy. The
+        # `#` in the global's name keeps the loader from registering it as a
+        # top-level parameter.
+        parameters = Pair{String, Symbol}[]  # name => default binding
+        default_exprs = Expr[]
+        for (i, body_expr) in enumerate(body.args)
+            if @capture(body_expr, @parameter(param_args__))
+                # MacroTools doesn't bind `x_Symbol` patterns inside a macrocall
+                if !(length(param_args) == 1 && @capture(param_args[1], param_name_ = default_) && param_name isa Symbol)
+                    throw(ArgumentError("@parameter takes a single `name = default` assignment, got: $(join(param_args::AbstractVector, ' '))"))
+                end
+                default_sym = Symbol(func_name, "#", param_name)
+                push!(parameters, "$(param_name)" => default_sym)
+                push!(default_exprs, :(const $default_sym = $default))
+                body.args[i] = :($param_name = Context.read_parameter($default_sym, $("$param_name")))
+            end
+        end
+        local_parameters = Set(first.(parameters))
+
         # Look through the body for @add_subvariable, @postprocess, and
         # @display calls to register them. Only toplevel calls are allowed.
         # Note that we capture the macro name and check it explicitly because
@@ -565,6 +591,9 @@ function _variable(ctx_module, expr, side_effects)
                         throw(ArgumentError("@display: '$(head)' is not the group argument of this @Variable"))
                     end
                     "$(group_type_name).$(tail)"
+                elseif disp_expr isa Symbol && string(disp_expr) in local_parameters
+                    # A leading dot makes it relative to the variable instance
+                    ".$(disp_expr)"
                 elseif disp_expr isa Symbol
                     string(disp_expr)
                 else
@@ -604,7 +633,10 @@ function _variable(ctx_module, expr, side_effects)
         dependencies_expr = Expr(:vect, dependencies...)
         subvariables_expr = Expr(:vect, subvariables...)
         displays_expr = Expr(:ref, :(Pair{String, String}), [:($target => $param) for (target, param) in displays]...)
+        parameters_expr = Expr(:ref, :(Pair{String, Any}), [:($name => $sym) for (name, sym) in parameters]...)
         new_function = quote
+            $(default_exprs...)
+
             function $func_name($(new_args...))
                 $body
             end
@@ -614,6 +646,7 @@ function _variable(ctx_module, expr, side_effects)
                 Context.variable_subvariables(::typeof($func_name)) = $subvariables_expr
                 Context.variable_postprocessors(::typeof($func_name)) = $postprocessors_expr
                 Context.variable_displays(::typeof($func_name)) = $displays_expr
+                Context.variable_parameters(::typeof($func_name)) = $parameters_expr
             end
         end
 
@@ -718,6 +751,15 @@ end
 macro display(args...)
     error("The @display macro may only be used inside of a @Variable block.")
 end
+
+macro parameter(args...)
+    error("The @parameter macro may only be used at the toplevel of a @Variable block.")
+end
+
+# The running variable instance's copy of its @parameter `name`: the Parameter
+# itself if declared with one, otherwise its value.
+read_parameter(::Parameter{T}, name::String) where T = worker_state.parameters["$(Meta.name[]).$(name)"]::Parameter{T}
+read_parameter(::T, name::String) where T = (worker_state.parameters["$(Meta.name[]).$(name)"]::Parameter{T}).value::T
 
 """
 Mark functions for execution in XFA.

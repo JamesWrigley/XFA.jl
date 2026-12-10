@@ -389,8 +389,38 @@ format_param_value(sel::ctx.IndexSelection) = "IndexSelection(\"$(sel)\")"
 format_param_value(dep::ctx.Dependency) = parameter_dep_to_source(dep)
 format_param_value(_) = nothing
 
-# Replace the first positional argument of a `name = Parameter(...)` assignment.
-# Used for top-level parameters declared like `roi = Parameter(RectROI())`.
+# Whether `node` calls `Parameter` or `Parameter{T}`.
+function is_parameter_call(node::SyntaxNode)
+    if kind(node) != K"call"
+        return false
+    end
+
+    callee = children(node)[1]
+    if kind(callee) == K"curly"
+        callee = children(callee)[1]
+    end
+    return is_leaf(callee) && callee.val == :Parameter
+end
+
+# Replace the value assigned by `name = rhs`: the value of a `Parameter(...)`
+# call (its last positional argument, after any handler, or its `value`
+# kwarg), or else the whole rhs.
+function replace_assigned_value(source::String, assignment::SyntaxNode, new_value::String)
+    rhs = children(assignment)[2]
+    target = rhs
+    if is_parameter_call(rhs)
+        positional = filter(c -> kind(c) ∉ (K"parameters", K"=", K"do"), children(rhs)[2:end])
+        if isempty(positional)
+            return replace_call_kwarg(source, rhs, "value", new_value)
+        end
+        target = positional[end]
+    end
+
+    br = byte_range(target)
+    return source[1:first(br)-1] * new_value * source[last(br)+1:end]
+end
+
+# Replace the value of a top-level `name = Parameter(...)` assignment.
 function replace_parameter_value(source::String, var_name::String, new_value::String)
     tree = parseall(SyntaxNode, source; ignore_errors=true)
     assign_node = find_assignment_call(tree, var_name)
@@ -399,31 +429,41 @@ function replace_parameter_value(source::String, var_name::String, new_value::St
         return source
     end
 
-    call_node = children(assign_node)[2]
-    cs = children(call_node)
-    # cs[1] is the callee; the first non-parameters child after it is the
-    # positional value we want to replace.
-    arg_node = nothing
-    for c in cs[2:end]
-        if kind(c) != K"parameters"
-            arg_node = c
-            break
-        end
-    end
-    if isnothing(arg_node)
-        @warn "Parameter assignment for '$(var_name)' has no positional argument"
+    return replace_assigned_value(source, assign_node, new_value)
+end
+
+# Replace the default of `@parameter field = ...` in the @Variable defining
+# `var_name`. References and group members share another variable's
+# definition, so theirs are left alone.
+function replace_variable_parameter(source::String, var_name::AbstractString,
+                                    field::AbstractString, new_value::String)
+    tree = parseall(SyntaxNode, source; ignore_errors=true)
+    # Group members are named "$group_name.$func_name"
+    var_node = occursin('.', var_name) ? nothing : find_variable_node(tree, var_name)
+    if isnothing(var_node) || !any(c -> kind(c) == K"function", children(var_node))
         return source
     end
 
-    br = byte_range(arg_node)
-    return source[1:first(br)-1] * new_value * source[last(br)+1:end]
+    param_macros = find_nodes(var_node) do node
+        kind(node) == K"macrocall" && macro_name_symbol(children(node)[1]) == Symbol("@parameter")
+    end
+    assignments = filter([children(m)[2] for m in param_macros]) do assignment
+        kind(assignment) == K"=" && children(assignment)[1].val == Symbol(field)
+    end
+    if isempty(assignments)
+        @warn "Could not find '@parameter $(field)' in '$(var_name)'"
+        return source
+    end
+
+    return replace_assigned_value(source, only(assignments), new_value)
 end
 
 # Write a parameter's new value into the source, picking the edit from its name:
-# a top-level `Parameter`, a postprocessor kwarg (`variable_postprocessors` maps
-# each variable to its postprocessors) or a group constructor kwarg.
+# a top-level `Parameter`, a variable's @parameter (its owner is in `dag`), a
+# postprocessor kwarg (`variable_postprocessors` maps each variable to its
+# postprocessors) or a group constructor kwarg.
 function replace_parameter(source::String, name::String, value,
-                           variable_postprocessors::Dict{String, Vector{String}})
+                           variable_postprocessors::Dict{String, Vector{String}}, dag::AbstractDict)
     new_value = format_param_value(value)
     dot_idx = findlast('.', name)
     if isnothing(new_value)
@@ -435,7 +475,9 @@ function replace_parameter(source::String, name::String, value,
         owner_name = name[1:dot_idx-1]
         field = name[dot_idx+1:end]
         var_name = findfirst(pps -> owner_name in pps, variable_postprocessors)
-        if isnothing(var_name)
+        if haskey(dag, owner_name)
+            return replace_variable_parameter(source, owner_name, field, new_value)
+        elseif isnothing(var_name)
             return replace_constructor_kwarg(source, owner_name, field, new_value)
         else
             return replace_postprocess_kwarg(source, var_name, variable_postprocessors[var_name],

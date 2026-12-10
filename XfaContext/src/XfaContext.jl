@@ -25,6 +25,7 @@ import MacroTools
 import MacroTools: @capture, postwalk, prettify
 import OrderedCollections: OrderedDict
 using Accessors: @set
+using ConstructionBase: ConstructionBase
 using DimensionalData: DimensionalData, DimensionalData as DD
 
 using DataStructures: DataStructures, CircularBuffer, isfull
@@ -73,6 +74,7 @@ function group_default_parameters end
 variable_subvariables(_) = String[]
 variable_postprocessors(_) = VariablePostprocessor[]
 variable_displays(_) = Pair{String, String}[]
+variable_parameters(_) = Pair{String, Any}[]
 
 # Returns the topic served by an input group, or nothing for generic inputs
 input_topic(::Any) = nothing
@@ -136,7 +138,7 @@ variable_origin(f) = f
 # These trait functions will be added to at runtime so they should have
 # concrete_only set, otherwise the first few new methods would invalidate
 # callers.
-for f in (variable_subvariables, variable_postprocessors, variable_displays, input_topic, input_device,
+for f in (variable_subvariables, variable_postprocessors, variable_displays, variable_parameters, input_topic, input_device,
           get_sources, monitored_properties, on_properties_changed, device_classes,
           postprocessor_dependencies, get_record, variable_origin)
     typeof(f).name.concrete_only = true
@@ -797,6 +799,25 @@ function find_parameter_owner(ctx::ContextState, param_name::String)
     haskey(ctx.groups, prefix) && return ctx.groups[prefix]
 
     return nothing
+end
+
+# Name `param` and add it to `parameters`.
+function register_parameter!(parameters, param::Parameter, name::String, has_owner::Bool)
+    if !isempty(param.name) && param.name != name
+        throw(XfaContextException("Parameter '$(name)' is already registered as '$(param.name)'"))
+    end
+
+    # Handlers are called with (owner, value) if there's an owner, otherwise (value)
+    nargs = has_owner ? 3 : 2
+    for handler in (param.update_handler, param.initializer)
+        if !isnothing(handler) && !any(m -> m.nargs == nargs, methods(handler))
+            arguments = has_owner ? "(owner, value)" : "(value)"
+            throw(XfaContextException("The handlers of parameter '$(name)' must take $(arguments)"))
+        end
+    end
+
+    param.name = name
+    parameters[name] = param
 end
 
 # Group members are named "$group_name.$func_name", top-level names have no dot.
@@ -1756,7 +1777,7 @@ function _is_context_method(m::Method)
 end
 
 function _cleanup_context_methods()
-    for f in (variable_dependencies, variable_subvariables, variable_postprocessors, input_dependencies, group_fields)
+    for f in (variable_dependencies, variable_subvariables, variable_postprocessors, variable_parameters, input_dependencies, group_fields)
         for m in methods(f)
             if _is_context_method(m)
                 Base.delete_method(m)
@@ -1828,9 +1849,9 @@ function load_from_module(ctx_module::Module, exprs::Vector{Expr}; @nospecialize
         isdefined(ctx_module, name) || continue
         obj = getfield(ctx_module, name)
 
-        if obj isa Parameter
-            obj.name = string(name)
-            parameters[string(name)] = obj
+        # Names with a `#` are generated, e.g. @parameter defaults
+        if obj isa Parameter && !occursin('#', string(name))
+            register_parameter!(parameters, obj, string(name), false)
         elseif obj isa Function && parentmodule(obj) === ctx_module &&
                hasmethod(variable_dependencies, Tuple{typeof(obj)})
             ctx_variables[obj] = variable_dependencies(obj)
@@ -1967,9 +1988,7 @@ function load_from_module(ctx_module::Module, exprs::Vector{Expr}; @nospecialize
         # end
         for field in fieldnames(group_type)
             if fieldtype(group_type, field) <: Parameter
-                param = getproperty(object, field)::Parameter
-                param.name = "$(group_name).$(field)"
-                parameters[param.name] = param
+                register_parameter!(parameters, getproperty(object, field)::Parameter, "$(group_name).$(field)", true)
             elseif fieldtype(group_type, field) <: Displayable
                 displayable = getproperty(object, field)::Displayable
                 displayable.name = "$(group_name).$(field)"
@@ -2051,12 +2070,26 @@ function load_from_module(ctx_module::Module, exprs::Vector{Expr}; @nospecialize
                 # Register Parameter fields from postprocessor instances
                 for field in fieldnames(typeof(processor))
                     if fieldtype(typeof(processor), field) <: Parameter
-                        param = getproperty(processor, field)::Parameter
-                        param.name = "$(pp_name).$(field)"
-                        parameters[param.name] = param
+                        register_parameter!(parameters, getproperty(processor, field)::Parameter, "$(pp_name).$(field)", true)
                     end
                 end
             end
+        end
+
+        # Each instance (references and group members included) gets its own
+        # copy of the @parameter defaults.
+        for (field, default) in variable_parameters(functions[name])
+            param_name = "$(name).$(field)"
+            if param_name in ctx_subvariables[name]
+                throw(XfaContextException("@parameter '$(param_name)' has the same name as a subvariable"))
+            end
+
+            param = if default isa Parameter
+                @set default.value = deepcopy(default.value)
+            else
+                Parameter(deepcopy(default))
+            end
+            register_parameter!(parameters, param, param_name, false)
         end
     end
 
@@ -2080,7 +2113,10 @@ function load_from_module(ctx_module::Module, exprs::Vector{Expr}; @nospecialize
                 throw(XfaContextException("@display targets unknown subvariable '$(target)' (on variable '$(var_name)')"))
             end
 
-            param_name = if occursin('.', ref)
+            param_name = if startswith(ref, '.')
+                # A @parameter of the variable itself
+                "$(var_name)$(ref)"
+            elseif occursin('.', ref)
                 _, field = split(ref, '.'; limit=2)
                 group_name, _ = split(var_name, '.'; limit=2)
                 "$(group_name).$(field)"

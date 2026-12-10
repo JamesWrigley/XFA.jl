@@ -5,6 +5,7 @@ authors = ["JamesWrigley <james.wrigley@xfel.eu>"]
 
 [deps]
 Accessors = "7d9f7c33-5ae7-4f3b-8dc6-eff91059b697"
+ConstructionBase = "187b0558-2788-49d3-abe0-74a17ed4e7c9"
 CurveFit = "5a033b19-8c74-5913-a970-47c3779ef25c"
 DataStructures = "864edb3b-99cc-5e75-8d2d-829cb0a9cfe8"
 DimensionalData = "0703355e-b756-11e9-17c0-8b28908087d0"
@@ -28,6 +29,7 @@ DimensionalData = {rev = "extra-lookups", url = "https://github.com/JamesWrigley
 
 [compat]
 Accessors = "0.1.44"
+ConstructionBase = "1.6.1"
 CurveFit = "1.9.1"
 DataStructures = "0.18, 0.19"
 DimensionalData = "0.30"

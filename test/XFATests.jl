@@ -736,12 +736,38 @@ end
     config_dir = mktempdir()
     test_engine = te.CreateContext(; exit_on_completion=true)
 
+    gui_state = Ref{Any}()
+
     @register_test(test_engine, "XFA", "Settings") do
         SetRef("Main window")
     end
 
+    @register_test(test_engine, "XFA", "Variable parameters") do
+        ctx = Context.load_from_string(raw"""
+        @Variable function foo()
+            @parameter k = 2
+            @parameter roi = Context.RectROI()
+            @display roi
+            return k
+        end
+        """)
+        state = gui_state[]
+        state.client.context.context_state = XFA.build_context_state(state, Context.to_dict(ctx))
+
+        # Enable the pipeline tab
+        state.client.status = XFA.RemoteStatus_Connected
+        state.client.context_path = "context.jl"
+        state.select_tab = XFA.MainTab_Pipeline
+        Yield(2)
+
+        # Check that a widget for the k parameter is displayed
+        @imcheck te.ItemExists("**/##k")
+        # But not for roi, which is edited on the plot instead
+        @imcheck !te.ItemExists("**/##roi")
+    end
+
     withenv("XFA_CONFIG_DIR" => config_dir) do
-        t, state = XFA.main(; test_engine)
+        t, gui_state[] = XFA.main(; test_engine)
         wait(t)
     end
     te.DestroyContext(test_engine)

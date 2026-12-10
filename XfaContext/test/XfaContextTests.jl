@@ -1168,6 +1168,82 @@ end
 
     @Variable foo -> karabo"foo.bar"
     """)
+
+    @testset "@parameter" begin
+        ctx = Context.load_from_string(raw"""
+        next_input = Base.Event()
+
+        @Input function input(::Context.MockInput, output)
+            put!(output, (0, nothing, Dict("foo" => Dict("bar" => 1))))
+            wait(next_input)
+            put!(output, (1, nothing, Dict("foo" => Dict("bar" => 1))))
+        end
+        i = Context.MockInput()
+
+        @Variable function foo(data -> karabo"foo.bar")
+            # Read as its value
+            @parameter k = 2
+            # Read as the Parameter itself
+            @parameter offset = Parameter(10)
+            # Copied without a value to infer its type from
+            @parameter unset = Parameter{Int}(; optional=true)
+            return data * k + offset.value
+        end
+
+        # Gets its own copies of foo's parameters
+        @Variable bar -> foo
+        """)
+        @test ctx.parameters["bar.unset"] isa Parameter{Int}
+
+        outputs() = Dict(vd.name => vd.data for vd in (take!(ctx.stream_output), take!(ctx.stream_output)))
+        Context.run(ctx) do
+            @test outputs() == Dict("foo" => 12, "bar" => 12)
+
+            Context.change_parameter(ctx, Parameter("bar.k", 3))
+            notify(Context.worker_state.current_ctx_module.next_input)
+            @test outputs() == Dict("foo" => 12, "bar" => 13)
+        end
+
+        ctx = Context.load_from_string(raw"""
+        @Group struct Cam end
+
+        @Variable function img(::Cam)
+            @parameter roi = Context.RectROI()
+            # Refers to the instance's own parameter
+            @display roi
+            return 0
+        end
+
+        cam1 = Cam()
+        cam2 = Cam()
+        """)
+        @test ctx.displays["cam1.img"] == ["cam1.img.roi"]
+        @test ctx.parameters["cam1.img.roi"] !== ctx.parameters["cam2.img.roi"]
+
+        @test_throws "same name as a subvariable" Context.load_from_string(raw"""
+        @Variable function foo(data -> karabo"foo.bar")
+            @parameter half = 2
+            @add_subvariable("half", data / half)
+            return data
+        end
+        """)
+
+        # Like every parameter, it can't be renamed
+        @test_throws "already registered as 'other'" Context.load_from_string(raw"""
+        @Variable function foo(data -> karabo"foo.bar")
+            @parameter k = Parameter("other", 1)
+            return data
+        end
+        """)
+
+        # And its handlers must take the arguments they're called with
+        @test_throws "must take (value)" Context.load_from_string(raw"""
+        @Variable function foo(data -> karabo"foo.bar")
+            @parameter k = Parameter(; value=1, update_handler=(_, _) -> nothing)
+            return data
+        end
+        """)
+    end
 end
 
 @testset "Property monitoring" begin
@@ -1488,7 +1564,7 @@ end
     ctx = Context.load_from_string(raw"""
     handler_called = Ref(false)
     @Group mutable struct Bar
-        x::Parameter{Int} = Parameter(0) do _; handler_called[] = true end
+        x::Parameter{Int} = Parameter(0) do _, _; handler_called[] = true end
         y::Parameter{Int}
         z::Int = 5
     end
@@ -1498,7 +1574,7 @@ end
     bar = ctx.groups["bar"]
     @test bar.x[] == 0 && bar.y[] == 10 && bar.z == 5
     @test !isnothing(bar.x.update_handler)
-    @invokelatest bar.x.update_handler(99)
+    @invokelatest bar.x.update_handler(bar, 99)
     @test invokelatest() do
         Context.worker_state.current_ctx_module.handler_called[]
     end

@@ -500,6 +500,11 @@ function draw_parameter_widget(name, param::Parameter{Bool})
     return changed, param.value
 end
 
+function draw_parameter_widget(name, ::Parameter{T}) where T
+    ig.TextDisabled("Unsupported parameter type: $(T)")
+    return false, nothing
+end
+
 function get_variable_typeinfo(name)
     variable_data = state[].client.variable_data
     if haskey(variable_data, name)

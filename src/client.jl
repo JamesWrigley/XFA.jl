@@ -589,6 +589,8 @@ function build_context_state(state, ctx_info)
     group_of(name) = first(g for g in group_names if startswith(name, "$(g)."))
 
     postprocessors_info = get(ctx_info, "postprocessors", Dict{String, Vector{String}}())
+    # Parameters overlaid on a plot are edited there, so nodes don't show them
+    displayed = Set{String}(Iterators.flatten(values(ctx_info["displays"])))
 
     # Build regular (non-group) variable nodes
     for (name, deps) in ctx_info["dag"]
@@ -622,6 +624,19 @@ function build_context_state(state, ctx_info)
         for subvar in ctx_info["subvariables"][name]
             subvar_id = add_subvariable!(ctx_state[name], ctx_info, name, name, subvar, pp_names)
             state.client.ne_output_pins[subvar_id] = OutputPinInfo(name, subvar)
+        end
+
+        # Its @parameter's. A dotted remainder belongs to a postprocessor, which
+        # draws it in its own tree.
+        params = Dict{String, Any}()
+        for (param_name, param) in ctx_info["parameters"]
+            field = chopprefix(param_name, "$(name).")
+            if startswith(param_name, "$(name).") && !occursin('.', field) && param_name ∉ displayed
+                params[field] = param
+            end
+        end
+        if !isempty(params)
+            ctx_state[name]["parameters"] = params
         end
     end
 
@@ -708,7 +723,7 @@ function build_context_state(state, ctx_info)
         end
 
         for (param_name, param) in ctx_info["parameters"]
-            if !group_filter(param_name)
+            if !group_filter(param_name) || param_name in displayed
                 continue
             end
 
@@ -1318,7 +1333,7 @@ function handle_msg(state, msg, replied_to::Union{PendingRequest, Nothing}=nothi
 
         if client.pending_source_edit == param.name
             apply_source_edit(state; reload=false) do source
-                edit.replace_parameter(source, param.name, param.value, client.context.variable_postprocessors)
+                edit.replace_parameter(source, param.name, param.value, client.context.variable_postprocessors, client.context.dag)
             end
             client.pending_source_edit = nothing
         end

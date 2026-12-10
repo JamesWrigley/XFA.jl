@@ -247,7 +247,7 @@ end
 
 function save_parameter(ctx::ContextState, name, value)
     source = read(ctx.path, String)
-    new_source = ContextEdit.replace_parameter(source, name, value, ctx.variable_postprocessors)
+    new_source = ContextEdit.replace_parameter(source, name, value, ctx.variable_postprocessors, ctx.dag)
     if new_source != source
         write(ctx.path, new_source)
     end
