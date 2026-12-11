@@ -1595,6 +1595,10 @@ function field_dim(data, field)
     end
 end
 
+# Whether `field` is the train IDs of a scalar history. `index` counts too, as
+# the layer sugar can't tell a scalar from a vector.
+is_train_ids(store, field) = field in ("trainId", "index") && store.data isa CircularBuffer
+
 # The values of a field of a variable: `value` is the data itself, `trainId`
 # the train IDs of a scalar history, and a dim gives its coordinates.
 function field_values(name, store, field)
@@ -1608,7 +1612,7 @@ function field_values(name, store, field)
         else
             data
         end
-    elseif field == "trainId" && data isa CircularBuffer
+    elseif is_train_ids(store, field)
         store.scalar_tids_cache
     elseif !isnothing(dim)
         dim_values(store, dim)
@@ -1616,9 +1620,6 @@ function field_values(name, store, field)
         throw(SpecError("$(name) has no field \"$(field)\""))
     end
 end
-
-# Whether the x field is a scalar history's train IDs, which a time axis replaces
-swaps_train_ids(store, field) = field == "trainId" && store.data isa CircularBuffer
 
 # Whether the view can show a time axis: its first layer is a scalar history
 # against train IDs, and the latest train has a timestamp.
@@ -1628,7 +1629,7 @@ function has_time_axis(view::SpecView)
     end
     spec = view.layers[1].spec
     store = view_store(view, spec.data)
-    return !isnothing(store) && isempty(spec.lookups) && swaps_train_ids(store, spec.x.field) &&
+    return !isnothing(store) && isempty(spec.lookups) && is_train_ids(store, spec.x.field) &&
            !isempty(store.scalar_timestamps_cache) && !isnan(last(store.scalar_timestamps_cache))
 end
 
@@ -1654,7 +1655,7 @@ end
 # A layer's x values, with train IDs replaced by timestamps (or ages) on a
 # time axis.
 function x_values(view::SpecView, name, store, field)
-    if view.time_axis == TimeAxis_TrainId || !swaps_train_ids(store, field)
+    if view.time_axis == TimeAxis_TrainId || !is_train_ids(store, field)
         field_values(name, store, field)
     elseif view.time_axis == TimeAxis_TimeAgo
         ages = resize!(store.scalar_time_ago_cache, length(store.scalar_timestamps_cache))
