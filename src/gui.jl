@@ -258,14 +258,15 @@ function draw_main_menubar()
             @c MenuItem("Stack tool", &state[].show_stacktool)
             @c MenuItem("Debug log", &state[].show_debug_log)
             @c MenuItem("State inspector", &state[].show_state_inspector)
-            if @c MenuItem("Engine logs", &state[].show_engine_logs)
-                state[].select_tab = MainTab_EngineLogs
-            end
 
             ig.EndMenu()
         end
 
         if ig.BeginMenu("View")
+            if @c MenuItem("Engine logs", &state[].show_engine_logs)
+                state[].select_tab = MainTab_EngineLogs
+            end
+
             if ig.BeginMenu("Time axis")
                 for (mode, label) in ((TimeAxis_TrainId, "Train ID"), (TimeAxis_LocalTime, "Local time"),
                                       (TimeAxis_UTC, "UTC"), (TimeAxis_TimeAgo, "Time ago"))
