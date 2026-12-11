@@ -401,5 +401,6 @@ function stream_bridge(bridge::KaraboInput, output)
         close(bridge_msgs)
         wait(input_task)
         wait(output_task)
+        empty!(bridge.buffer_pool)
     end
 end
