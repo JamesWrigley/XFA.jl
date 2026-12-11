@@ -377,7 +377,8 @@ end
     # A model's parameters come in a fixed order
     @test XFA.model_function(XFA.ModelFunction_Gaussian, "fit", [1.0, 2.0, 0.0, 1.0])(0.0) == 3.0
     @test XFA.model_function(XFA.ModelFunction_Linear, "fit", [2.0, 1.0])(3.0) == 7.0
-    @test_throws "a gaussian takes 4 parameters" XFA.model_function(XFA.ModelFunction_Gaussian, "fit", [1.0, 2.0])
+    @test XFA.model_function(XFA.ModelFunction_Gaussian, "fit", [2.0, 0.0, 1.0])(0.0) == 2.0
+    @test_throws "a gaussian takes 3 parameters" XFA.model_function(XFA.ModelFunction_Gaussian, "fit", [1.0, 2.0])
     @test XFA.datasets(compiled) == Set(["spectra", "intensity", "motor", "spectra.fit", "spectra.line"])
 
     # A unit spec: an image, with the defaults

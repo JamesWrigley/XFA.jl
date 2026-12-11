@@ -2054,11 +2054,12 @@ function model_function(func, name, p)
             throw(SpecError("$(name): a line takes 2 parameters (slope, intercept) and optionally R², got $(length(p))"))
         end
         x -> p[1] * x + p[2]
-    else
-        if length(p) != 4
-            throw(SpecError("$(name): a gaussian takes 4 parameters (y0, A, μ, σ), got $(length(p))"))
-        end
+    elseif length(p) == 4
         x -> gaussian(x, p[1], p[2], p[3], p[4])
+    elseif length(p) == 3
+        x -> gaussian(x, 0, p[1], p[2], p[3])
+    else
+        throw(SpecError("$(name): a gaussian takes 3 parameters (A, μ, σ) or 4 (y0, A, μ, σ), got $(length(p))"))
     end
 end
 
