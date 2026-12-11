@@ -1259,7 +1259,7 @@ function run_post_pipeline(ctx::ContextState, n_variables::Int)
 
             if remaining == 0
                 delete!(pending, vd.tid)
-                train_cleared!(ctx, run, saved_runs)
+                train_cleared!(ctx, vd.tid, run, saved_runs)
                 release(vd.tid)
             else
                 pending[vd.tid] = (remaining, run)

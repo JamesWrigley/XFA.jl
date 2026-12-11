@@ -782,7 +782,10 @@ end
         # Back-to-back runs are recorded separately, and a cleared train of one saves the other
         record(VariableData(; tid=3, name="foo", data=[1, 2, 3], run=run6))
         saved_runs = Set{Context.DaqRun}()
-        Context.train_cleared!(ctx, run6, saved_runs)
+        # Except for an older train, which can clear late
+        Context.train_cleared!(ctx, 1, nothing, saved_runs)
+        @test isempty(saved_runs)
+        Context.train_cleared!(ctx, 3, run6, saved_runs)
         @test saved_runs == Set([run5])
         @test collect(keys(sessions())) == [run6]
         @test Context.run_status(ctx).ntrains == 1

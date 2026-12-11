@@ -217,9 +217,10 @@ function record_output!(sessions, saved, vd::VariableData)
     end
 end
 
-# Called once every variable has emitted for a train of `run`, which means
-# every other run has ended and can be saved.
-function train_cleared!(ctx, run, saved_runs)
+# Called once every variable has emitted for train `tid` of `run`, which means
+# every other run with only older trains has ended and can be saved. Trains
+# don't clear in order, so an older train of another run doesn't end one.
+function train_cleared!(ctx, tid, run, saved_runs)
     ended = @lock ctx.run_sessions begin
         sessions = ctx.run_sessions[]
         status = nothing
@@ -229,7 +230,7 @@ function train_cleared!(ctx, run, saved_runs)
             status = RunStatus(session, false)
         end
         Threads.atomic_xchg!(ctx.recording_run, status)
-        [pop!(sessions, r) for r in collect(keys(sessions)) if r != run]
+        [pop!(sessions, r) for (r, session) in collect(sessions) if r != run && tid > session.latest_tid]
     end
 
     for session in ended
@@ -270,9 +271,11 @@ end
 
 # Write a run whose trains have all been recorded to DAMNIT
 function save_run(ctx, session::RunSession)
+    (; proposal, run) = session.run
     # Saving may have been turned off during the run
-    if ctx.damnit_enabled[] && !isempty(session.buffers)
-        (; proposal, run) = session.run
+    if ctx.damnit_enabled[] && isempty(session.buffers)
+        @warn "Run $(run) of proposal $(proposal) ended with no outputs recorded, not saving it to DAMNIT"
+    elseif ctx.damnit_enabled[]
         status = RunStatus(session, true)
         Threads.atomic_xchg!(ctx.saving_run, status)
         # A failed submission (e.g. damnit not installed) mustn't take down the pipeline
