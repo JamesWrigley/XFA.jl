@@ -721,7 +721,7 @@ end
 function draw_fit_overlay(view_id, fit::FitSettings)
     name = FIT_TYPES[fit.fit_type[] + 1]
     if !isempty(fit.model_x)
-        ImPlot.PlotLine("$(name) fit", fit.model_x, fit.model_y)
+        ImPlot.PlotLine("$(name) fit", fit.model_x, fit.model_y; spec=ImPlot.ImPlotSpec(; LineWeight=LINE_WEIGHT))
     end
 
     if name != "None" && fit.restrict_x
@@ -2443,12 +2443,17 @@ function image_bounds(frame::Image)
     return (rows, cols, x_min, x_max, y_min, y_max)
 end
 
+# Width of plotted lines in pixels
+const LINE_WEIGHT = 1.5f0
+
 # Draws a frame with its ImPlot primitive.
 function plot_frame!(frame::Line)
+    # Scatter keeps the default weight, which ImPlot also applies to marker outlines
+    weight = frame.style === :scatter ? 1f0 : LINE_WEIGHT
     spec = if isnothing(frame.color)
-        ImPlot.ImPlotSpec(; FillAlpha=frame.opacity)
+        ImPlot.ImPlotSpec(; FillAlpha=frame.opacity, LineWeight=weight)
     else
-        ImPlot.ImPlotSpec(; LineColor=frame.color, FillAlpha=frame.opacity)
+        ImPlot.ImPlotSpec(; LineColor=frame.color, FillAlpha=frame.opacity, LineWeight=weight)
     end
     if frame.style === :scatter
         ImPlot.PlotScatter(frame.label, frame.xs, frame.ys; spec)
@@ -2480,7 +2485,7 @@ function plot_frame!(frame::Band)
     # Same label_id ties the band and line to one legend entry so ImPlot
     # gives them matching colors.
     ImPlot.PlotShaded(frame.label, frame.xs, frame.lower, frame.upper; spec=ImPlot.ImPlotSpec(; FillAlpha=0.5))
-    ImPlot.PlotLine(frame.label, frame.xs, frame.line_ys)
+    ImPlot.PlotLine(frame.label, frame.xs, frame.line_ys; spec=ImPlot.ImPlotSpec(; LineWeight=LINE_WEIGHT))
 end
 
 # The image, with a readout of the pixel under the mouse.
