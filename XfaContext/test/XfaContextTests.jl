@@ -716,17 +716,17 @@ end
 
     @testset "Changing DAMNIT_VARIABLES" begin
         ctx = load(["foo", "bar"])
-        Context.begin_run(ctx, 1234, 5, 0)
-        @lock ctx.run_session begin
+        run = Context.DaqRun(1234, 5)
+        @lock ctx.run_sessions begin
             for name in ("foo", "bar")
-                Context.record_output!(ctx.run_session[][], ctx.saved_outputs, VariableData(; tid=1, name, data=1.0))
+                Context.record_output!(ctx.run_sessions[], ctx.saved_outputs, VariableData(; tid=1, name, data=1.0, run))
             end
         end
 
         # Unsaved outputs are dropped, and newly saved ones are a run event
         entries = [Context.DamnitEntry("bar", nothing), Context.DamnitEntry("foo.fit", Context.SaveMode_Last)]
         @test_logs (:warn, r"1 saved output") Context.set_damnit_entries!(ctx, entries)
-        session = @lock ctx.run_session ctx.run_session[][]
+        session = @lock ctx.run_sessions ctx.run_sessions[][run]
         @test ctx.damnit_entries == entries
         @test ctx.saved_outputs == Dict("bar" => nothing, "foo.fit" => Context.SaveMode_Last)
         @test collect(keys(session.buffers)) == ["bar"]
@@ -740,31 +740,23 @@ end
     @testset "Run recording" begin
         ctx = Context.load_from_string("x = Parameter(1)")
         ctx.saved_outputs = Dict("foo" => nothing, "foo.avg" => nothing, "bar" => Context.SaveMode_PerTrain)
-        record(vd) = @lock ctx.run_session Context.record_output!(ctx.run_session[][], ctx.saved_outputs, vd)
-        current_session() = @lock ctx.run_session ctx.run_session[][]
+        record(vd) = @lock ctx.run_sessions Context.record_output!(ctx.run_sessions[], ctx.saved_outputs, vd)
+        sessions() = @lock ctx.run_sessions copy(ctx.run_sessions[])
+        run5 = Context.DaqRun(1234, 5)
+        run6 = Context.DaqRun(1234, 6)
 
-        # Only trains within the run are recorded. The input buffer is re-used
-        # between trains, so the recorder has to copy it.
+        # The input buffer is re-used between trains, so the recorder has to copy it
         data = zeros(2)
         function record_train(tid)
             data .= (tid, 2tid)
             avg = VariableData(; tid, name="foo.avg", data=[tid, tid], save_mode=Context.SaveMode_Last)
             record(VariableData(; tid, name="foo", data, x_axis=[1.0, 2.0], xlabel="energy",
-                                subvariables=Dict{String, Any}("foo.avg" => avg)))
-            record(VariableData(; tid, name="bar", data=tid / 2, save_mode=Context.SaveMode_Last))
+                                subvariables=Dict{String, Any}("foo.avg" => avg), run=run5))
+            record(VariableData(; tid, name="bar", data=tid / 2, save_mode=Context.SaveMode_Last, run=run5))
         end
-        Context.begin_run(ctx, 1234, 5, 10)
-        @test ctx.run_bounds[] == Context.RunBounds(1234, 5, 10, nothing)
-        foreach(record_train, 9:12)
-        Context.end_run(ctx, 1234, 5, 12)
-        @test ctx.run_bounds[] == Context.RunBounds(1234, 5, 10, 12)
-        record_train(13)
-
-        # Saving is disabled, so finishing only clears the session
-        session = current_session()
-        Context.finish_run!(ctx)
-        @test isnothing(current_session())
-        @test isnothing(ctx.run_bounds[])
+        foreach(record_train, 10:12)
+        session = only(Context.take_runs!(ctx))
+        @test isempty(sessions())
 
         # Per-train samples are stacked along trainId, with the output's labelled axis
         foo = Context.saved_value("foo", session.buffers["foo"])
@@ -777,21 +769,23 @@ end
         @test Context.saved_value("bar", session.buffers["bar"]) == [5.0, 5.5, 6.0]
 
         # A shape change restarts the buffer and is kept as an event
-        Context.begin_run(ctx, 1234, 6, 0)
-        record(VariableData(; tid=1, name="foo", data=[1, 2]))
-        @test_logs (:warn, r"changed shape") record(VariableData(; tid=2, name="foo", data=[1, 2, 3]))
-        @test current_session().buffers["foo"].tids == [2]
-        @test only(current_session().events).outputs == ["foo"]
+        record(VariableData(; tid=1, name="foo", data=[1, 2], run=run5))
+        @test_logs (:warn, r"changed shape") record(VariableData(; tid=2, name="foo", data=[1, 2, 3], run=run5))
+        session = sessions()[run5]
+        @test session.buffers["foo"].tids == [2]
+        @test only(session.events).outputs == ["foo"]
 
         # So is a parameter change, from the newest train recorded
         @test_logs (:warn, r"Parameter 'x' changed") Context.change_parameter(ctx, Parameter("x", 2))
-        @test current_session().events[end].tid == 2
+        @test session.events[end].tid == 2
 
-        # A run that hasn't ended isn't finalised, and starting another discards it
-        Context.finish_run!(ctx)
-        @test !isnothing(current_session())
-        @test_logs (:warn, r"Discarding unfinished run 6") match_mode=:any Context.begin_run(ctx, 1234, 7, 0)
-        @test isempty(current_session().buffers)
+        # Back-to-back runs are recorded separately, and a cleared train of one saves the other
+        record(VariableData(; tid=3, name="foo", data=[1, 2, 3], run=run6))
+        saved_runs = Set{Context.DaqRun}()
+        Context.train_cleared!(ctx, run6, saved_runs)
+        @test saved_runs == Set([run5])
+        @test collect(keys(sessions())) == [run6]
+        @test Context.run_status(ctx).ntrains == 1
     end
 
     @testset "Run metadata" begin
@@ -801,7 +795,7 @@ end
                 put!(output, (tid, nothing, Dict("foo" => Dict("bar" => 1))))
             end
         end
-        i = Context.MockInput()
+        i = Context.MockInput(; run=Context.DaqRun(1234, 5))
 
         @Variable function meta(data -> karabo"foo.bar")
             return (Context.Meta.proposal[], Context.Meta.run_number[])
@@ -813,45 +807,14 @@ end
         ctx.on_output = vd -> push!(outputs, vd.data)
         ctx.damnit_enabled[] = true
 
-        # Only trains in the run see its proposal and number
-        Context.begin_run(ctx, 1234, 5, 10)
+        # Trains labelled with the run see its proposal and number
         Context.run(ctx) do
             @test timedwait(() -> length(outputs) == 2, 5) == :ok
         end
-        @test outputs == [(-1, -1), (1234, 5)]
+        @test outputs == [(1234, 5), (1234, 5)]
 
         # The progress counts the run's trains and the size of what's recorded
-        @test Context.run_status(ctx) == Context.RunStatus(1234, 5, 1, sizeof((1234, 5)), false)
-    end
-
-    @testset "Online finalisation" begin
-        # The run ends at train 10 while the stream stays open, so the first
-        # train past its end finalises it
-        ctx = Context.load_from_string("""
-        @Input function input(::Context.MockInput, output)
-            Context.begin_run(Context.current_ctx, 1234, 5, 1)
-            for tid in 1:12
-                put!(output, (tid, nothing, Dict("foo" => Dict("bar" => 1))))
-                if tid == 10
-                    Context.end_run(Context.current_ctx, 1234, 5, 10)
-                end
-            end
-            while isopen(output)
-                sleep(0.01)
-            end
-        end
-        i = Context.MockInput()
-
-        @Variable foo -> karabo"foo.bar"
-        """)
-        bounds = []
-        ctx.on_output = vd -> push!(bounds, ctx.run_bounds[])
-
-        Context.run(ctx) do
-            @test timedwait(() -> length(bounds) == 12 && isnothing(ctx.run_bounds[]), 5) == :ok
-        end
-        @test bounds[11] == Context.RunBounds(1234, 5, 1, 10)
-        @test isnothing(bounds[12])
+        @test Context.run_status(ctx) == Context.RunStatus(1234, 5, 2, 2 * sizeof((1234, 5)), false)
     end
 
     @testset "submit_damnit" begin

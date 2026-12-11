@@ -4,12 +4,6 @@
 # depends on the engine's webproxy/device discovery and the ZMQ KaraboBridge
 # transport. Context files name it via the prelude registered in XfaEngine.jl.
 
-# A run of the tracked DAQ being recorded
-struct DaqRun
-    proposal::Int
-    run::Int
-end
-
 @Group mutable struct KaraboInput
     manual_configuration::Parameter{Bool} = Parameter(false)
     trainmatcher::Parameter{KaraboDevice} = Parameter{KaraboDevice}(; optional=true, filter_topics=false,
@@ -39,7 +33,8 @@ end
     stream::Any = nothing
 
     daq_properties::Dict{String, Any} = Dict{String, Any}()
-    daq_run::Maybe{DaqRun} = nothing
+    daq_run::Maybe{Context.DaqRun} = nothing
+    replay_run::Maybe{Context.DaqRun} = nothing
 
     # Lease TTL (in seconds) reported by the trainmatchers subscribeSources
     # slot. Leases are renewed at half this interval while streaming.
@@ -69,6 +64,7 @@ end
 function daq_changed(bridge::KaraboInput, _)
     empty!(bridge.daq_properties)
     bridge.daq_status[] = (0, 0, "")
+    bridge.daq_run = nothing
     if Context.current_ctx.is_running[]
         Context.request_rewire(Context.current_ctx)
     end
@@ -93,37 +89,32 @@ function Context.monitored_properties(bridge::KaraboInput)
     end
 end
 
-# Report the tracked DAQ's runs to the core, bounded by the trains its state
-# changed in. The RunManager passes through CHANGING when starting, stopping and
-# pausing, which is ignored, so a pause keeps the run. The properties are sent
-# again after a restart, which mustn't start the run over.
+Context.current_run(bridge::KaraboInput) = bridge.offline[] ? bridge.replay_run : bridge.daq_run
+
+# The RunManager passes through CHANGING when starting, stopping and pausing,
+# which is ignored so that a pause keeps the run.
 function Context.on_properties_changed(bridge::KaraboInput, changed)
     props = bridge.daq_properties
     for (property, (; value)) in changed
         props[property] = value
     end
-    bridge.daq_status[] = (Int(get(props, "proposalNumber", 0)), Int(get(props, "runNumber", 0)),
-                           string(get(props, "state", "")))
+    proposal = Int(get(props, "proposalNumber", 0))
+    run = Int(get(props, "runNumber", 0))
+    state = string(get(props, "state", ""))
+    bridge.daq_status[] = (proposal, run, state)
 
-    if haskey(changed, "state")
-        ctx = Context.current_ctx
-        (; value, tid) = changed["state"]
-        if value in ("ACQUIRING", "PAUSED")
-            if !haskey(props, "proposalNumber") || !haskey(props, "runNumber")
+    if state in ("ACQUIRING", "PAUSED")
+        if !haskey(props, "proposalNumber") || !haskey(props, "runNumber")
+            # Warned once per state change rather than on every property change
+            if haskey(changed, "state")
                 @warn "The DAQ is acquiring but its proposal or run number is unknown, not recording the run"
-            else
-                proposal = Int(props["proposalNumber"])
-                run = Int(props["runNumber"])
-                daq_run = bridge.daq_run
-                if isnothing(daq_run) || (daq_run.proposal, daq_run.run) != (proposal, run)
-                    Context.begin_run(ctx, proposal, run, tid)
-                    bridge.daq_run = DaqRun(proposal, run)
-                end
             end
-        elseif value != "CHANGING" && !isnothing(bridge.daq_run)
-            Context.end_run(ctx, bridge.daq_run.proposal, bridge.daq_run.run, tid - 1)
             bridge.daq_run = nothing
+        else
+            bridge.daq_run = Context.DaqRun(proposal, run)
         end
+    elseif state != "CHANGING"
+        bridge.daq_run = nothing
     end
 
     return false
@@ -228,6 +219,14 @@ function Context.release!(bridge::KaraboInput, tid)
             bridge.progress_sent = time()
             bridge.progress[] = (bridge.processed, total)
         end
+
+        # Every train of the replay has been recorded
+        if bridge.processed == total
+            ctx = Context.current_ctx
+            for session in Context.take_runs!(ctx)
+                Context.save_run(ctx, session)
+            end
+        end
     end
 end
 
@@ -244,23 +243,16 @@ function stream_run(bridge::KaraboInput, output)
     bridge.progress_sent = 0.0
     bridge.progress[] = (0, length(bridge.stream.train_ids))
 
-    ctx = Context.current_ctx
-    train_ids = bridge.stream.train_ids
     run_id = @invokelatest Context.data_collection_run(dc)
     if isnothing(run_id)
         @warn "The run doesn't record its proposal and run number, so it can't be saved to DAMNIT"
     end
-    recording = !isnothing(run_id) && !isempty(train_ids)
-    if recording
-        Context.begin_run(ctx, run_id[1], run_id[2], first(train_ids))
-    end
+    bridge.replay_run = isnothing(run_id) ? nothing : Context.DaqRun(run_id...)
+    # Drop the partial recording of a stopped replay
+    Context.take_runs!(Context.current_ctx)
 
     try
         @invokelatest Context.feed!(bridge.stream, output, bridge.rate)
-        # Stopping the pipeline closes `output`, so a partial replay isn't saved
-        if recording && isopen(output)
-            Context.end_run(ctx, run_id[1], run_id[2], last(train_ids))
-        end
     finally
         stream = bridge.stream
         bridge.stream = nothing

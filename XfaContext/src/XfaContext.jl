@@ -91,6 +91,9 @@ get_sources(::Any) = SourceInfo[]
 # emitted for a train, after which the input may free the train's data.
 release!(::Any, tid) = nothing
 
+# The run of an input group's trains, read after each `on_properties_changed`
+current_run(::Any) = nothing
+
 # Karabo slow properties a group wants change notifications for, as full
 # Dependency's. They're routed and subscribed like the DAG's Karabo deps.
 monitored_properties(::Any) = Dependency[]
@@ -140,7 +143,7 @@ variable_origin(f) = f
 # concrete_only set, otherwise the first few new methods would invalidate
 # callers.
 for f in (variable_subvariables, variable_postprocessors, variable_displays, variable_parameters, input_topic, input_device,
-          get_sources, monitored_properties, on_properties_changed, device_classes,
+          get_sources, current_run, monitored_properties, on_properties_changed, device_classes,
           postprocessor_dependencies, get_record, variable_origin)
     typeof(f).name.concrete_only = true
 end
@@ -255,15 +258,9 @@ end
     saved_outputs::Dict{String, Maybe{SaveMode}} = Dict{String, Maybe{SaveMode}}()
     # Whether outputs are recorded at all
     damnit_enabled::Threads.Atomic{Bool} = Threads.Atomic{Bool}(false)
-    # The run being recorded, see `begin_run`
-    run_session::Base.Lockable{Base.RefValue{Maybe{RunSession}}, ReentrantLock} =
-        Base.Lockable(Ref{Maybe{RunSession}}(nothing))
-    # The session's bounds, updated with it. Maybe keeps the value boxed so
-    # reads are a single atomic pointer load rather than a lock.
-    run_bounds::Threads.Atomic{Maybe{RunBounds}} = Threads.Atomic{Maybe{RunBounds}}(nothing)
-    # The session's progress, readable without its lock
-    run_ntrains::Threads.Atomic{Int} = Threads.Atomic{Int}(0)
-    run_nbytes::Threads.Atomic{Int} = Threads.Atomic{Int}(0)
+    run_sessions::Base.Lockable{Dict{DaqRun, RunSession}, ReentrantLock} =
+        Base.Lockable(Dict{DaqRun, RunSession}())
+    recording_run::Threads.Atomic{Maybe{RunStatus}} = Threads.Atomic{Maybe{RunStatus}}(nothing)
     # The run being submitted to DAMNIT, if any
     saving_run::Threads.Atomic{Maybe{RunStatus}} = Threads.Atomic{Maybe{RunStatus}}(nothing)
     # Overrides the proposal's DAMNIT directory, for tests
@@ -747,15 +744,13 @@ function change_parameter(ctx::ContextState, new_param::Parameter)
         end
     end
 
-    # The run being recorded no longer has consistent data. The change takes
+    # The runs being recorded no longer have consistent data. The change takes
     # effect from about the newest train recorded.
-    @lock ctx.run_session begin
-        session = ctx.run_session[][]
-        if !isnothing(session)
+    @lock ctx.run_sessions begin
+        for session in values(ctx.run_sessions[])
             message = "Parameter '$(new_param.name)' changed during the run"
-            tid = latest_tid(session)
-            @warn message tid
-            push!(session.events, RunEvent(tid, String[], message))
+            @warn message tid=session.latest_tid
+            push!(session.events, RunEvent(session.latest_tid, String[], message))
         end
     end
 end
@@ -851,20 +846,21 @@ end
 convert_python(x) = x
 convert_python(v::VariableData) = @set v.data = convert_python(v.data)
 
-function wrap_result(result, tid, name; subvariables=Dict{String, Any}(), update_rate=0.0, timestamp=NaN)
+function wrap_result(result, tid, name; subvariables=Dict{String, Any}(), update_rate=0.0, timestamp=NaN, run=nothing)
     if result isa VariableData
         v = @set result.tid = tid
         v = @set v.name = name
         v = @set v.subvariables = subvariables
         v = @set v.timestamp = timestamp
+        v = @set v.run = run
         if !isempty(v.plot_specs)
             v = @set v.plot_specs = [bind_variable(spec, name) for spec in v.plot_specs]
         end
         @set v.update_rate = update_rate
     elseif result isa Histogram1D
-        VariableData(result; tid, name, subvariables, update_rate, timestamp)
+        VariableData(result; tid, name, subvariables, update_rate, timestamp, run)
     else
-        VariableData(; tid, name, data=result, subvariables, update_rate, timestamp)
+        VariableData(; tid, name, data=result, subvariables, update_rate, timestamp, run)
     end
 end
 
@@ -888,7 +884,9 @@ end
 # differs from the last one seen. Groups are notified before the fan-out so
 # the DAG sees a train only after they've reacted to it, and a group reporting
 # a changed dependency asks `wait_pipeline` for a restart with the new wiring.
-function stream_input(ctx, name, channel, downstream_neighbours, rates, monitors=[])
+# Each train is labelled with the `current_run` of `run_source`, the input's
+# group or the offline feeder.
+function stream_input(ctx, name, run_source, channel, downstream_neighbours, rates, monitors=[])
     rate = RunningRate()
     last_update_tids = Dict{String, Int}()
     try
@@ -949,8 +947,9 @@ function stream_input(ctx, name, channel, downstream_neighbours, rates, monitors
                 end
             end
 
+            run = @invokelatest current_run(run_source)
             putall!(values(downstream_neighbours),
-                    VariableData(; tid=Int(tid), data=sources, timestamp=@something(timestamp, NaN)))
+                    VariableData(; tid=Int(tid), data=sources, timestamp=@something(timestamp, NaN), run))
             @debug "Pushed input data from '$(name)' to: $(keys(downstream_neighbours))"
         end
     catch ex
@@ -989,7 +988,7 @@ function stream_external_dependency(name, input_neighbour, downstream_neighbours
                 end
             end
 
-            result = VariableData(; tid=input.tid, name, data, timestamp=input.timestamp)
+            result = VariableData(; tid=input.tid, name, data, timestamp=input.timestamp, input.run)
             putall!(values(downstream_neighbours), result)
             @debug "Pushed data for '$(name)' to: $(keys(downstream_neighbours))"
         end
@@ -1006,7 +1005,7 @@ function stream_external_dependency(name, input_neighbour, downstream_neighbours
     end
 end
 
-function stream_variable(name, stream_output, upstream, downstream, deps, postprocessors, run_bounds;
+function stream_variable(name, stream_output, upstream, downstream, deps, postprocessors;
                          max_train_latency::Integer=20)
     # Initialize the scratch space
     scratch = Dict{String, Any}()
@@ -1076,14 +1075,11 @@ function stream_variable(name, stream_output, upstream, downstream, deps, postpr
 
             f = worker_state.dag_functions[name]
             subvar_values = Dict{String, Any}()
-            bounds = run_bounds[]
-            proposal, run_number = if !isnothing(bounds) && in_run(bounds, tid)
-                bounds.proposal, bounds.run
-            else
-                -1, -1
-            end
+            labelled = findfirst(vd -> !isnothing(vd.run), matched_data)
+            run = isnothing(labelled) ? nothing : matched_data[labelled].run
+            proposal, run_number = isnothing(run) ? (-1, -1) : (run.proposal, run.run)
             timestamp = train_timestamp(matched_data)
-            empty_result = VariableData(; tid, name, data=nothing, timestamp)
+            empty_result = VariableData(; tid, name, data=nothing, timestamp, run)
             @debug "Executing variable '$(name)'..."
             @lock worker_state.task_locks[name] begin
                 # Build args from deps, extracting subvariable values as
@@ -1184,12 +1180,12 @@ function stream_variable(name, stream_output, upstream, downstream, deps, postpr
 
             # Wrap subvariable values in VariableData
             for (subvar_name, subvar_value) in subvar_values
-                subvar_values[subvar_name] = wrap_result(subvar_value, tid, subvar_name; timestamp)
+                subvar_values[subvar_name] = wrap_result(subvar_value, tid, subvar_name; timestamp, run)
             end
 
             # Send output (NaN rate before the second tick → report 0)
             update_rate = isnan(rate.value) ? 0.0 : rate.value
-            out = wrap_result(out, tid, name; subvariables=subvar_values, update_rate, timestamp)
+            out = wrap_result(out, tid, name; subvariables=subvar_values, update_rate, timestamp, run)
             emit(out)
             @debug "Pushed output from '$(name)' to: $(keys(downstream))"
         end
@@ -1230,13 +1226,15 @@ function stream_variable(name, stream_output, upstream, downstream, deps, postpr
     end
 end
 
-# Post-pipeline stage: records the saved outputs of the run being recorded,
+# Post-pipeline stage: records the saved outputs into their run's session,
 # passes each output to `ctx.on_output` and releases a train from the inputs
-# once all `n_variables` variables have emitted for it. A run that has ended is
-# finalised once the stream closes.
+# once all `n_variables` variables have emitted for it. Runs aren't saved when
+# the stream closes, so they carry on after a restart.
 function run_post_pipeline(ctx::ContextState, n_variables::Int)
     stream = ctx.stream_output
-    pending = Dict{Int, Int}()
+    # Each train's remaining outputs and run
+    pending = Dict{Int, Tuple{Int, Maybe{DaqRun}}}()
+    saved_runs = Set{DaqRun}()
     inputs = Any[get_input_group(ctx, name) for name in keys(ctx.inputs)]
     push!(inputs, ctx.input_feeder)
     filter!(!isnothing, inputs)
@@ -1244,18 +1242,15 @@ function run_post_pipeline(ctx::ContextState, n_variables::Int)
     try
         while isopen(stream) || isready(stream)
             vd = take!(stream)
-            remaining = get(pending, vd.tid, n_variables) - 1
-            if ctx.damnit_enabled[]
-                @lock ctx.run_session begin
-                    session = ctx.run_session[][]
-                    if !isnothing(session)
-                        record_output!(session, ctx.saved_outputs, vd)
-                        if remaining == 0 && in_run(session, vd.tid)
-                            Threads.atomic_add!(ctx.run_ntrains, 1)
-                            ctx.run_nbytes[] = sum(buffer -> sizeof(buffer.data), values(session.buffers); init=0)
-                        end
-                    end
-                end
+            remaining, run = get(pending, vd.tid, (n_variables, nothing))
+            remaining -= 1
+            if isnothing(run)
+                run = vd.run
+            end
+
+            # Late trains of a run that's been saved are dropped
+            if ctx.damnit_enabled[] && !isnothing(vd.run) && vd.run ∉ saved_runs
+                @lock ctx.run_sessions record_output!(ctx.run_sessions[], ctx.saved_outputs, vd)
             end
 
             if !isnothing(ctx.on_output)
@@ -1264,15 +1259,10 @@ function run_post_pipeline(ctx::ContextState, n_variables::Int)
 
             if remaining == 0
                 delete!(pending, vd.tid)
+                train_cleared!(ctx, run, saved_runs)
                 release(vd.tid)
-
-                # An ended run is finalised once a train past its end has cleared
-                bounds = ctx.run_bounds[]
-                if !isnothing(bounds) && !isnothing(bounds.last_tid) && vd.tid > bounds.last_tid
-                    finish_run!(ctx)
-                end
             else
-                pending[vd.tid] = remaining
+                pending[vd.tid] = (remaining, run)
             end
         end
     catch ex
@@ -1285,8 +1275,6 @@ function run_post_pipeline(ctx::ContextState, n_variables::Int)
         @warn "$(length(pending)) train(s) did not clear the pipeline"
         foreach(release, keys(pending))
     end
-
-    finish_run!(ctx)
 end
 
 # Simple function that will asynchronously watch the DAG and close the
@@ -1453,7 +1441,9 @@ function start_pipeline(ctx::ContextState; offline::Bool=false, input_buffer_siz
         end
         ctx.input_variable_channels[name] = downstream_neighbours
 
-        ctx.input_variables_tasks[name] = Threads.@spawn :samepool @with Meta.name => name stream_input(ctx, name, ctx.input_channels[name], downstream_neighbours, ctx.input_rates, get(monitors, name, []))
+        group = get_input_group(ctx, name)
+        run_source = isnothing(group) ? ctx.input_feeder : group
+        ctx.input_variables_tasks[name] = Threads.@spawn :samepool @with Meta.name => name stream_input(ctx, name, run_source, ctx.input_channels[name], downstream_neighbours, ctx.input_rates, get(monitors, name, []))
         errormonitor(ctx.input_variables_tasks[name])
     end
 
@@ -1521,7 +1511,7 @@ function start_pipeline(ctx::ContextState; offline::Bool=false, input_buffer_siz
         # value once per matched train instead of running stream_variable.
         if haskey(ctx.variable_overrides, name)
             ctx.variable_tasks[name] = Threads.@spawn offline_emitter(name, ctx.stream_output, downstream,
-                                                                      ctx.variable_overrides[name], ctx.matched_tids)
+                                                                      ctx.variable_overrides[name], ctx.matched_tids, ctx.input_feeder)
             errormonitor(ctx.variable_tasks[name])
             continue
         end
@@ -1531,7 +1521,7 @@ function start_pipeline(ctx::ContextState; offline::Bool=false, input_buffer_siz
             pp_name => ctx.postprocessors[pp_name]
             for pp_name in get(ctx.variable_postprocessors, name, String[])
         )
-        ctx.variable_tasks[name] = Threads.@spawn @with Meta.name => name stream_variable(name, ctx.stream_output, args, downstream, ctx.dag[name], var_pps, ctx.run_bounds; max_train_latency)
+        ctx.variable_tasks[name] = Threads.@spawn @with Meta.name => name stream_variable(name, ctx.stream_output, args, downstream, ctx.dag[name], var_pps; max_train_latency)
         errormonitor(ctx.variable_tasks[name])
     end
 

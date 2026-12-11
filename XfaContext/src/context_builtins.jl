@@ -1,6 +1,9 @@
-@Group struct MockInput end
+@Group mutable struct MockInput
+    run::Maybe{DaqRun} = nothing
+end
 
 update_sources(::MockInput, _) = nothing
+current_run(input::MockInput) = input.run
 
 struct KaraboDevice
     topic::String

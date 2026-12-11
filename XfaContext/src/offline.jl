@@ -178,10 +178,11 @@ end
 # Stand-in for stream_variable used by offline overrides: emits the override
 # value for each matched train instead of computing the variable. Pacing comes
 # from backpressure on the (blocking) downstream channels.
-function offline_emitter(name, stream_output, downstream, value, tids)
+function offline_emitter(name, stream_output, downstream, value, tids, feeder)
+    run = current_run(feeder)
     try
         for tid in tids
-            out = VariableData(tid, name, value_for_train(value, tid))
+            out = VariableData(; tid, name, data=value_for_train(value, tid), run)
             put!(stream_output, out)
             putall!(values(downstream), out)
         end
@@ -196,6 +197,16 @@ function offline_emitter(name, stream_output, downstream, value, tids)
     end
 end
 
+# The offline runner's input feeder, labelling every train with the replayed run
+struct OfflineFeeder{F}
+    feed::F
+    run::DaqRun
+end
+
+(feeder::OfflineFeeder)(channel) = feeder.feed(channel)
+release!(feeder::OfflineFeeder, tid) = release!(feeder.feed, tid)
+current_run(feeder::OfflineFeeder) = feeder.run
+
 # Shared driver for both `run` methods. Given a prepared `plan`, the matched
 # train ids and an `input_feeder` (called with a channel to push `(tid, timestamp, data)`
 # per train, and `release!`d once a train is done), wire the single "offline"
@@ -205,21 +216,18 @@ end
 function run_offline_plan(plan::ContextState, matched_tids, input_feeder;
                           saved_outputs=nothing, run_id=nothing)
     plan.matched_tids = matched_tids
-    plan.input_feeder = input_feeder
+    plan.input_feeder = OfflineFeeder(input_feeder, DaqRun(something(run_id, (-1, -1))...))
     plan.inputs = Dict{String, Any}("offline" => OrderedDict{Any, Any}())
     plan.dep_to_input = build_dep_routing(plan)
 
-    # Recorded in a session without boundaries that's never finalised
+    # The feeder gives every train the same label so the run is never saved,
+    # its session is read back afterwards instead
     plan.saved_outputs = if isnothing(saved_outputs)
         Dict{String, Maybe{SaveMode}}(name => SaveMode_PerTrain for name in output_names(plan))
     else
         saved_outputs
     end
     plan.damnit_enabled[] = true
-    proposal, run = something(run_id, (-1, -1))
-    session = RunSession(; proposal, run, first_tid=-1)
-    plan.run_session = Base.Lockable(Ref{Maybe{RunSession}}(session))
-    Threads.atomic_xchg!(plan.run_bounds, RunBounds(session))
 
     start_pipeline(plan; offline=true)
     try
@@ -229,7 +237,9 @@ function run_offline_plan(plan::ContextState, matched_tids, input_feeder;
         stop_pipeline(plan)
     end
 
-    return Dict{String, Any}(name => saved_value(name, buffer) for (name, buffer) in session.buffers)
+    sessions = take_runs!(plan)
+    buffers = isempty(sessions) ? Dict{String, SaveBuffer}() : only(sessions).buffers
+    return Dict{String, Any}(name => saved_value(name, buffer) for (name, buffer) in buffers)
 end
 
 # Offline replay entry point. `values` maps each external (Karabo) dependency

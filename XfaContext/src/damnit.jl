@@ -77,31 +77,14 @@ function store!(buffer::SaveBuffer, out::VariableData)
     end
 end
 
-# A run being recorded, from `begin_run` until it's finalised
+# The recorded outputs of a run
 @kwdef mutable struct RunSession
-    const proposal::Int
-    const run::Int
-    const first_tid::Int
-    last_tid::Maybe{Int} = nothing
+    const run::DaqRun
+    ntrains::Int = 0
+    latest_tid::Int = 0
     const buffers::Dict{String, SaveBuffer} = Dict{String, SaveBuffer}()
     const events::Vector{RunEvent} = RunEvent[]
 end
-
-# The newest train recorded so far
-latest_tid(session::RunSession) = maximum(b -> maximum(b.tids; init=session.first_tid), values(session.buffers); init=session.first_tid)
-
-# A snapshot of the recorded run's bounds, which variables read every train to
-# set Meta.proposal/Meta.run_number without taking the session lock.
-struct RunBounds
-    proposal::Int
-    run::Int
-    first_tid::Int
-    last_tid::Maybe{Int}
-end
-
-RunBounds(session::RunSession) = RunBounds(session.proposal, session.run, session.first_tid, session.last_tid)
-
-in_run(x::Union{RunSession, RunBounds}, tid) = tid >= x.first_tid && (isnothing(x.last_tid) || tid <= x.last_tid)
 
 # The run being recorded, for showing its progress
 struct RunStatus
@@ -112,18 +95,16 @@ struct RunStatus
     saving::Bool
 end
 
+function RunStatus(session::RunSession, saving)
+    nbytes = sum(buffer -> sizeof(buffer.data), values(session.buffers); init=0)
+    RunStatus(session.run.proposal, session.run.run, session.ntrains, nbytes, saving)
+end
+
 # Read from the context's atomics, so it doesn't take the session lock. A run
 # being saved is shown over one being recorded.
 function run_status(ctx)
     saving = ctx.saving_run[]
-    bounds = ctx.run_bounds[]
-    if !isnothing(saving)
-        saving
-    elseif isnothing(bounds)
-        nothing
-    else
-        RunStatus(bounds.proposal, bounds.run, ctx.run_ntrains[], ctx.run_nbytes[], false)
-    end
+    isnothing(saving) ? ctx.recording_run[] : saving
 end
 
 function parse_save_mode(mode::Symbol)
@@ -198,69 +179,72 @@ end
 # buffers dropped.
 function set_damnit_entries!(ctx, entries::Vector{DamnitEntry})
     saved = expand_saved_outputs(ctx, entries)
-    @lock ctx.run_session begin
+    @lock ctx.run_sessions begin
         old = ctx.saved_outputs
         ctx.damnit_entries = entries
         ctx.saved_outputs = saved
 
-        session = ctx.run_session[][]
-        if !isnothing(session)
+        changed = sort!([name for (name, override) in saved
+                         if !haskey(old, name) || old[name] != override])
+        for session in values(ctx.run_sessions[])
             filter!(kv -> haskey(saved, kv.first), session.buffers)
-            changed = sort!([name for (name, override) in saved
-                             if !haskey(old, name) || old[name] != override])
             if !isempty(changed)
-                tid = latest_tid(session)
                 message = "$(length(changed)) saved output(s) changed partway through the run"
-                @warn message tid
-                push!(session.events, RunEvent(tid, changed, message))
+                @warn message tid=session.latest_tid
+                push!(session.events, RunEvent(session.latest_tid, changed, message))
             end
         end
     end
 end
 
-# Start recording run `run` of `proposal` from train `first_tid`, called by an
-# input that knows about runs. An unfinished earlier run is discarded.
-function begin_run(ctx, proposal, run, first_tid)
-    @lock ctx.run_session begin
-        old = ctx.run_session[][]
-        if !isnothing(old)
-            @warn "Discarding unfinished run $(old.run) of proposal $(old.proposal)"
-        end
-        session = RunSession(; proposal, run, first_tid)
-        ctx.run_session[][] = session
-        ctx.run_ntrains[] = 0
-        ctx.run_nbytes[] = 0
-        Threads.atomic_xchg!(ctx.run_bounds, RunBounds(session))
+# Record the saved outputs among a variable's output and its subvariables.
+# Called with the lock held.
+function record_output!(sessions, saved, vd::VariableData)
+    if !haskey(sessions, vd.run)
+        @info "Recording run $(vd.run.run) of proposal $(vd.run.proposal) from train $(vd.tid)"
+        sessions[vd.run] = RunSession(; run=vd.run)
     end
-    @info "Recording run $(run) of proposal $(proposal) from train $(first_tid)"
-end
+    session = sessions[vd.run]
+    session.latest_tid = max(session.latest_tid, vd.tid)
 
-# Stop recording the run at train `last_tid`. It's finalised once its trains
-# have cleared the pipeline.
-function end_run(ctx, proposal, run, last_tid)
-    @lock ctx.run_session begin
-        session = ctx.run_session[][]
-        if isnothing(session) || (session.proposal, session.run) != (proposal, run)
-            @warn "Ignoring the end of run $(run) of proposal $(proposal), it isn't being recorded"
-        else
-            session.last_tid = last_tid
-            Threads.atomic_xchg!(ctx.run_bounds, RunBounds(session))
+    if haskey(saved, vd.name)
+        record_sample!(session, vd.name, saved[vd.name], vd)
+    end
+    for (name, out) in vd.subvariables
+        if haskey(saved, name)
+            record_sample!(session, name, saved[name], out)
         end
     end
 end
 
-# Record the saved outputs among a variable's output and its subvariables, if
-# its train is part of the run. Called with the session's lock held.
-function record_output!(session::RunSession, saved, vd::VariableData)
-    if in_run(session, vd.tid)
-        if haskey(saved, vd.name)
-            record_sample!(session, vd.name, saved[vd.name], vd)
+# Called once every variable has emitted for a train of `run`, which means
+# every other run has ended and can be saved.
+function train_cleared!(ctx, run, saved_runs)
+    ended = @lock ctx.run_sessions begin
+        sessions = ctx.run_sessions[]
+        status = nothing
+        if haskey(sessions, run)
+            session = sessions[run]
+            session.ntrains += 1
+            status = RunStatus(session, false)
         end
-        for (name, out) in vd.subvariables
-            if haskey(saved, name)
-                record_sample!(session, name, saved[name], out)
-            end
-        end
+        Threads.atomic_xchg!(ctx.recording_run, status)
+        [pop!(sessions, r) for r in collect(keys(sessions)) if r != run]
+    end
+
+    for session in ended
+        push!(saved_runs, session.run)
+        save_run(ctx, session)
+    end
+end
+
+# Remove and return every run being recorded
+function take_runs!(ctx)
+    @lock ctx.run_sessions begin
+        Threads.atomic_xchg!(ctx.recording_run, nothing)
+        sessions = collect(values(ctx.run_sessions[]))
+        empty!(ctx.run_sessions[])
+        sessions
     end
 end
 
@@ -284,24 +268,12 @@ function record_sample!(session::RunSession, name, override, out::VariableData)
     end
 end
 
-# Write the session to DAMNIT if its run has ended. Called once the pipeline
-# has processed every train it will.
-function finish_run!(ctx)
-    session, status = @lock ctx.run_session begin
-        s = ctx.run_session[][]
-        if !isnothing(s) && !isnothing(s.last_tid)
-            status = RunStatus(s.proposal, s.run, ctx.run_ntrains[], ctx.run_nbytes[], true)
-            ctx.run_session[][] = nothing
-            Threads.atomic_xchg!(ctx.run_bounds, nothing)
-            s, status
-        else
-            nothing, nothing
-        end
-    end
-
+# Write a run whose trains have all been recorded to DAMNIT
+function save_run(ctx, session::RunSession)
     # Saving may have been turned off during the run
-    if !isnothing(session) && ctx.damnit_enabled[] && !isempty(session.buffers)
-        (; proposal, run) = session
+    if ctx.damnit_enabled[] && !isempty(session.buffers)
+        (; proposal, run) = session.run
+        status = RunStatus(session, true)
         Threads.atomic_xchg!(ctx.saving_run, status)
         # A failed submission (e.g. damnit not installed) mustn't take down the pipeline
         try

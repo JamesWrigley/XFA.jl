@@ -300,6 +300,11 @@ HRule(; variable::AbstractString="", subvariable::Union{AbstractString, Nothing}
 # outputs that already accumulate (e.g. a moving average or histogram).
 @enum SaveMode SaveMode_PerTrain SaveMode_Last
 
+struct DaqRun
+    proposal::Int
+    run::Int
+end
+
 @kwdef struct VariableData{T}
     tid::Int = 0
     name::Union{String, Nothing} = nothing
@@ -321,6 +326,7 @@ HRule(; variable::AbstractString="", subvariable::Union{AbstractString, Nothing}
     records::Vector{String} = String[]
     save_mode::SaveMode = SaveMode_PerTrain
     timestamp::Float64 = NaN
+    run::Maybe{DaqRun} = nothing
 end
 
 VariableData(data; kwargs...) = VariableData(; data, kwargs...)

@@ -762,10 +762,14 @@ end
         for (tid, state) in [(2, "CHANGING"), (3, "PAUSED"), (4, "CHANGING"), (5, "ACQUIRING"), (6, "CHANGING")]
             change(tid; state)
         end
-        @test ctx.run_bounds[] == Context.RunBounds(1234, 5, 1, nothing)
-        change(7; state="MONITORING")
-        @test ctx.run_bounds[] == Context.RunBounds(1234, 5, 1, 6)
-        @test bridge.daq_status[] == (1234, 5, "MONITORING")
+        @test Context.current_run(bridge) == Context.DaqRun(1234, 5)
+
+        # A new run straight after, without the stopped state being seen
+        change(7; state="ACQUIRING", runNumber=6)
+        @test Context.current_run(bridge) == Context.DaqRun(1234, 6)
+        change(8; state="MONITORING")
+        @test isnothing(Context.current_run(bridge))
+        @test bridge.daq_status[] == (1234, 6, "MONITORING")
     end
 
     @testset "Source leases ($(pattern))" for pattern in (KaraboBridge.BridgePattern_REP,
@@ -952,16 +956,17 @@ end
             """; prelude=KARABO_PRELUDE)
             run_ids = []
             ctx.on_output = vd -> push!(run_ids, vd.data)
+            ctx.damnit_enabled[] = true
 
             Context.run(ctx; offline=true, timeout=60) do
                 @test timedwait(() -> isready(ctx.pipeline_events), 30) == :ok
                 @test take!(ctx.pipeline_events) == :finished
             end
 
-            # Every train is in the run, which is finalised once they've cleared the pipeline
+            # Every train is in the run, which is saved once they've cleared the pipeline
             @test length(run_ids) == 400
             @test all(==((700000, 450)), run_ids)
-            @test isnothing(@lock ctx.run_session ctx.run_session[][])
+            @test isempty(@lock ctx.run_sessions ctx.run_sessions[])
         end
     end
 end
