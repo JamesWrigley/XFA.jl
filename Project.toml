@@ -38,7 +38,6 @@ ZfpCompression = "43441a71-1662-41c6-b8ea-40ed1525242b"
 
 [sources]
 DimensionalData = {rev = "extra-lookups", url = "https://github.com/JamesWrigley/DimensionalData.jl.git"}
-ImGuiColorTextEdit = {rev = "master", url = "https://github.com/JuliaImGui/ImGuiColorTextEdit.jl.git"}
 XfaContext = {path = "XfaContext"}
 XfaEngine = {path = "XfaEngine"}
 
@@ -53,7 +52,7 @@ DimensionalData = "0.30"
 FFTW = "1"
 GLFW = "3, 4"
 HTTP = "2"
-ImGuiColorTextEdit = "1"
+ImGuiColorTextEdit = "1.0.0"
 ImGuiNodeEditor = "1.0.0"
 ImPlot = "1"
 LibGit2 = "1"
