@@ -623,17 +623,20 @@ end
 
 ## Scan postprocessor
 
-# Bins its source by the position of a scanned motor (see `ScanBinner`). In
-# automatic mode (the default) it follows a Karabacon scantool: the scantool is
-# picked from the inputs' devices, the motor from the scantool's configuration,
-# each scan is binned afresh at half its step size, and the last `n_scans`
-# finished scans are kept as records. In manual mode `motor` and `resolution`
-# are set by hand and the bins accumulate.
+# Bins its source by the position of a scanned motor, or of two for a mesh scan
+# (see `ScanBinner`). In automatic mode (the default) it follows a Karabacon
+# scantool: the scantool is picked from the inputs' devices, the motors from the
+# scantool's configuration, each scan is binned afresh at half its step size,
+# and the last `n_scans` finished scans are kept as records. In manual mode
+# `motor` (and `motor2` for a mesh) and the resolutions are set by hand and the
+# bins accumulate. Mesh scans only bin scalars, into a matrix.
 mutable struct Scan <: AbstractPostprocessor
     automatic::Parameter{Bool}
     scantool::Parameter{KaraboDevice}
     motor::Parameter{Dependency}
+    motor2::Parameter{Dependency}
     resolution::Parameter{Float64}
+    resolution2::Parameter{Float64}
     n_scans::Parameter{Int}
     history_budget::Parameter{Int}
     # For 1-D scans moving several motors together: the first of these that's
@@ -642,27 +645,29 @@ mutable struct Scan <: AbstractPostprocessor
 
     binner::Union{Nothing, ScanBinner}
     # The scantool's configuration and state on the last train, the followed
-    # motor's index into its active motors (nothing if none) and its alias.
+    # motors' indices into its active motors (empty if none) and their aliases.
     motor_config::Any
     state::String
-    motor_idx::Union{Nothing, Int}
-    motor_alias::String
+    motor_idxs::Vector{Int}
+    motor_aliases::Vector{String}
     # Label of the running scan, nothing between scans
     scan_label::Union{Nothing, String}
-    # The followed motor's start position, and whether the running scan reached it
-    start_position::Union{Nothing, Float64}
+    # The followed motors' start positions, and whether the running scan reached them
+    start_positions::Vector{Float64}
     reached_start::Bool
     records::OrderedDict{String, VariableData}
 end
 
-function Scan(; automatic=true, scantool=nothing, motor=nothing, resolution=1e-3, n_scans=10,
-              history_budget=64 * 1024 * 1024, motor_priority=String[])
+function Scan(; automatic=true, scantool=nothing, motor=nothing, motor2=nothing, resolution=1e-3,
+              resolution2=1e-3, n_scans=10, history_budget=64 * 1024 * 1024, motor_priority=String[])
     Scan(Parameter{Bool}(; value=automatic, update_handler=scan_rewire),
          Parameter{KaraboDevice}(; value=scantool, update_handler=scan_rewire, filter_device_classes=["Karabacon"]),
          Parameter{Dependency}(; value=motor, update_handler=scan_motor_changed, optional=true),
+         Parameter{Dependency}(; value=motor2, update_handler=scan_motor_changed, optional=true),
          Parameter{Float64}(; value=resolution, update_handler=scan_rebin),
+         Parameter{Float64}(; value=resolution2, update_handler=scan_rebin),
          Parameter(n_scans), Parameter(history_budget), motor_priority,
-         nothing, nothing, "", nothing, "", nothing, nothing, false, OrderedDict{String, VariableData}())
+         nothing, nothing, "", Int[], String[], nothing, Float64[], false, OrderedDict{String, VariableData}())
 end
 
 default_name(::Scan) = "scan"
@@ -691,7 +696,7 @@ function device_classes(s::Scan)
 end
 
 # The scantool's state and configuration (see `follow_scantool!`) in automatic
-# mode, then the motor's position once it's known.
+# mode, then the motors' positions once they're known.
 function postprocessor_dependencies(s::Scan)
     deps = Dependency[]
     if s.automatic[] && isassigned(s.scantool)
@@ -705,49 +710,58 @@ function postprocessor_dependencies(s::Scan)
     end
     if isassigned(s.motor)
         push!(deps, s.motor[])
+        if isassigned(s.motor2)
+            push!(deps, s.motor2[])
+        end
     end
     return deps
 end
 
 get_record(s::Scan, key) = s.records[key]
 
-# The call matches `postprocessor_dependencies`: no motor yet, a motor alone, or
-# the scantool's properties followed by the motor once it's known.
+scan_resolutions(s::Scan) = (s.resolution[], s.resolution2[])
+
+# The call matches `postprocessor_dependencies`: no motor yet, the motors alone,
+# or the scantool's properties followed by the motors once they're known.
 (s::Scan)(data) = scan_output(s)
 
-# A motor in automatic mode is only binned along with its scantool
-function (s::Scan)(data, position)
+# Motors in automatic mode are only binned along with their scantool
+function (s::Scan)(data, position, position2=nothing)
     if !s.automatic[]
-        bin_scan!(s, data, position)
+        bin_scan!(s, data, isassigned(s.motor2) ? (position, position2) : (position,))
     end
     return scan_output(s)
 end
 
 function (s::Scan)(data, state, scan_type, starts, stops, steps, start_positions, motor_ids, aliases,
-                   position_keys, position=nothing)
+                   position_keys, position=nothing, position2=nothing)
     follow_scantool!(s, state, scan_type, starts, stops, steps, start_positions, motor_ids, aliases,
                      position_keys)
-    # Only the running scan is binned, along its motor
-    if !isnothing(s.scan_label) && !isnothing(s.motor_idx)
+    # Only the running scan is binned, along its motors. Until a new motor is
+    # wired its position is missing, so nothing is binned.
+    if !isnothing(s.scan_label) && !isempty(s.motor_idxs)
+        positions = (position, position2)[eachindex(s.motor_idxs)]
         # Skip the initial move to the start, which can cross other levels
-        if !s.reached_start && !isnothing(position) && !isnothing(s.start_position)
-            if abs(position - s.start_position) <= s.resolution[]
+        if !s.reached_start && !any(isnothing, positions)
+            resolutions = scan_resolutions(s)
+            if all(d -> abs(positions[d] - s.start_positions[d]) <= resolutions[d], eachindex(positions))
                 s.reached_start = true
             end
         end
         if s.reached_start
-            bin_scan!(s, data, position)
+            bin_scan!(s, data, positions)
         end
     end
     return scan_output(s)
 end
 
-function bin_scan!(s::Scan, data, position)
-    if !isnothing(position) && !isnothing(data)
+function bin_scan!(s::Scan, data, positions)
+    if !isnothing(data) && !any(isnothing, positions)
         if isnothing(s.binner)
-            s.binner = ScanBinner(1; names=(:position, :position2))
+            s.binner = ScanBinner(length(positions); names=(:position, :position2))
         end
-        push!(s.binner, data, position; resolutions=[s.resolution[]], history_budget=s.history_budget[])
+        push!(s.binner, data, positions...; resolutions=scan_resolutions(s)[eachindex(positions)],
+              history_budget=s.history_budget[])
     end
 end
 
@@ -759,10 +773,10 @@ end
 
 # Follow the scantool's configuration and scans. The 1-D scan types move all
 # active motors along a single axis, so one of them is followed (see
-# `motor_priority`); mesh scans aren't supported yet. A scan starts when the
+# `motor_priority`); mesh scans move two, one per axis. A scan starts when the
 # state enters ACQUIRING other than from PAUSED (a resume) and ends when it's
-# back to ON, or ERROR for an aborted scan. Step scans set the resolution from
-# their step size, other scans have no useful one.
+# back to ON, or ERROR for an aborted scan. Step scans set the resolutions from
+# their step sizes, other scans have no useful one.
 function follow_scantool!(s::Scan, state, scan_type, starts, stops, steps, start_positions, motor_ids,
                           aliases, position_keys)
     # The trainmatcher has no value for a property until it's first updated
@@ -772,30 +786,36 @@ function follow_scantool!(s::Scan, state, scan_type, starts, stops, steps, start
         position_keys = String.(position_keys)
         if (scan_type, motors, position_keys) != s.motor_config
             s.motor_config = (scan_type, motors, position_keys)
-            s.motor_idx = if scan_type in ("mesh", "dmesh")
-                @warn "Scan '$(Meta.name[])': mesh scans aren't supported yet" maxlog=1
-                nothing
-            # The position keys are cleared on a motor change until the
-            # scantool is configured again
-            elseif scan_type == "tscan" || isempty(motors) || length(position_keys) != length(motors)
-                nothing
+            s.motor_idxs = if scan_type == "tscan" || isempty(motors) || length(position_keys) != length(motors)
+                # The position keys are cleared on a motor change until the
+                # scantool is configured again
+                Int[]
+            elseif scan_type in ("mesh", "dmesh")
+                [1, 2]
             else
                 preferred = findfirst(in(motors), s.motor_priority)
-                isnothing(preferred) ? 1 : findfirst(==(s.motor_priority[preferred]), motors)
+                [isnothing(preferred) ? 1 : findfirst(==(s.motor_priority[preferred]), motors)]
             end
 
             # The aliases are listed in the same order as the device ids
-            if isnothing(s.motor_idx)
-                s.motor_alias = ""
-            else
-                s.motor_alias = String(aliases[s.motor_idx])
+            s.motor_aliases = String.(aliases[s.motor_idxs])
+            if !isempty(s.motor_idxs)
                 dev = s.scantool[]
-                motor = karabo_dependency(isempty(dev.topic) ? nothing : dev.topic, motors[s.motor_idx],
-                                          position_keys[s.motor_idx])
-                if !isassigned(s.motor) || s.motor[] != motor
-                    tryset(s.motor, motor; force=true)
-                    @info "Scan '$(Meta.name[])' follows $(motor.source) of scantool '$(dev.name)'"
-                    request_rewire(current_ctx)
+                topic = isempty(dev.topic) ? nothing : dev.topic
+                for (d, param) in enumerate((s.motor, s.motor2))
+                    motor = if d <= length(s.motor_idxs)
+                        i = s.motor_idxs[d]
+                        karabo_dependency(topic, motors[i], position_keys[i])
+                    else
+                        nothing
+                    end
+                    if param[] != motor
+                        tryset(param, motor; force=true)
+                        if !isnothing(motor)
+                            @info "Scan '$(Meta.name[])' follows $(motor.source) of scantool '$(dev.name)'"
+                        end
+                        request_rewire(current_ctx)
+                    end
                 end
             end
         end
@@ -805,17 +825,18 @@ function follow_scantool!(s::Scan, state, scan_type, starts, stops, steps, start
             s.scan_label = "$(Libc.strftime("%Y-%m-%d %H:%M:%S", time())) ($(join(aliases, ", ")))"
             s.binner = nothing
             # Absolute, unlike a dscan's start points
-            s.start_position = isnothing(s.motor_idx) ? nothing : Float64(start_positions[s.motor_idx])
+            s.start_positions = Float64.(start_positions[s.motor_idxs])
             s.reached_start = false
             # Half a step snaps positions onto the nearest level. Start/stop
             # points are per motor (a single one applies to every motor), the
-            # step count is shared.
-            if scan_type in ("ascan", "dscan") && !isnothing(s.motor_idx)
-                i = s.motor_idx
-                step = abs(Float64(stops[min(i, end)] - starts[min(i, end)]))
-                resolution = step / max(steps[1], 1) / 2
-                if resolution > 0
-                    tryset(s.resolution, resolution)
+            # step count is shared except in a mesh, which has one per axis.
+            if scan_type in ("ascan", "dscan", "mesh", "dmesh")
+                for (d, i) in enumerate(s.motor_idxs)
+                    step = abs(Float64(stops[min(i, end)] - starts[min(i, end)]))
+                    resolution = step / max(steps[min(d, end)], 1) / 2
+                    if resolution > 0
+                        tryset((s.resolution, s.resolution2)[d], resolution)
+                    end
                 end
             end
         elseif state in ("ON", "ERROR") && !isnothing(s.scan_label)
@@ -837,26 +858,29 @@ function scan_bins(s::Scan)
     if isnothing(s.binner) || isnothing(s.binner.seq)
         return nothing
     else
-        motor = Symbol(if !isempty(s.motor_alias)
-            s.motor_alias
-        elseif isassigned(s.motor)
-            s.motor[].name
-        else
-            "position"
-        end)
-        # The axes are labelled by the dims: the position after the motor, the
+        seq = s.binner.seq
+        motors = ntuple(length(seq.names)) do d
+            param = (s.motor, s.motor2)[d]
+            Symbol(if d <= length(s.motor_aliases)
+                s.motor_aliases[d]
+            elseif isassigned(param)
+                param[].name
+            else
+                seq.names[d]
+            end)
+        end
+        # The axes are labelled by the dims: the positions after the motors, the
         # values and an anonymous value dim after the binned output
         source = Symbol(first(rsplit(Meta.name[], '.'; limit=2)))
-        seq = s.binner.seq
-        data = if DD.hasdim(seq.mean, :dim_1)
-            DD.set(seq.mean, :position => motor, :dim_1 => source)
-        else
-            DD.set(seq.mean, :position => motor)
+        data = DD.set(seq.mean, map(=>, seq.names, motors)...)
+        if DD.hasdim(data, :dim_1)
+            data = DD.set(data, :dim_1 => source)
         end
-        # The std is pooled over a vector's elements, so only scalar scans get
-        # one, as an `uncertainty` lookup drawn as a band around them. It's
+        # The std is pooled over a vector's elements, so only 1-D scalar scans
+        # get one, as an `uncertainty` lookup drawn as a band around them. It's
         # copied since the binner keeps updating it.
         if ndims(seq.mean) == 1
+            motor = only(motors)
             positions = DD.rebuild(DD.lookup(data, motor); extras=(; uncertainty=copy(parent(seq.std))))
             data = DD.set(data, motor => positions)
         end

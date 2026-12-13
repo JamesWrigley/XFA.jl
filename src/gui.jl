@@ -479,7 +479,7 @@ function draw_dep_editor(label, dep::Dependency, dep_id::Integer;
 end
 
 function draw_parameter_widget(name, param::Parameter{Dependency})
-    dep = param.value
+    dep = something(param.value, Dependency(""))
     dep_id = hash(param.name)
     edited, new_dep = draw_dep_editor("param-dep-$(param.name)", dep, dep_id)
     if edited

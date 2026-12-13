@@ -1454,6 +1454,38 @@ end
     key = only(out.records)
     @test endswith(key, "(x, a)")
     @test Context.get_record(scn, key).data == out.data
+
+    # A mesh follows both motors, binning a matrix at half of each axis' step size
+    ctx = Context.load_from_string(raw"""
+    train(tid, state, x, y, intensity) =
+        tid => Dict("det" => Dict("intensity" => intensity), "X" => Dict("pos" => x), "Y" => Dict("pos" => y),
+                    "SCAN" => Dict("state" => state, "scanEnv.scanType" => "mesh",
+                                   "scanEnv.startPoints" => [0.0, 0.0], "scanEnv.stopPoints" => [1.0, 0.5],
+                                   "scanEnv.steps" => [1, 1], "scanEnv.actualStartPositions" => [0.0, 0.0],
+                                   "deviceEnv.activeMotors" => ["x", "y"],
+                                   "deviceEnv.activeMotorDeviceIds" => ["X", "Y"],
+                                   "deviceEnv.activeMotorPositionKeys" => ["pos", "pos"]))
+    @Input function input(::Context.MockInput, output)
+        for (tid, data) in [train(1, "ON", 0.0, 0.0, 0.0), train(2, "ACQUIRING", 0.0, 0.0, 1.0),
+                            train(3, "ACQUIRING", 1.0, 0.5, 2.0), train(4, "ON", 1.0, 0.5, 3.0)]
+            put!(output, (tid, nothing, data))
+        end
+    end
+    x = Context.MockInput()
+
+    @Variable function intensity(x -> karabo"det.intensity")
+        @postprocess Context.Scan(; scantool=KaraboDevice("", "SCAN"))
+        return x
+    end
+    """)
+    scn = ctx.postprocessors["intensity.scan"]
+    @test Context.run_pipeline(ctx)
+    @test scn.motor2[] == karabo"Y.pos"
+    @test !Context.run_pipeline(ctx)
+    @test scn.resolution2[] ≈ 0.25
+    out = last(scan_outputs())
+    @test Context.DD.lookup(out.data, :y) ≈ [0.0, 0.5]
+    @test isequal(collect(out.data), [1.0 NaN; NaN 2.0])
 end
 
 @testset "@Input" begin
@@ -2529,6 +2561,17 @@ end
         out = @test_logs (:warn, r"shape changed") bin(scn, [1.0, 2.0, 3.0], 0.02)
         @test size(out.data) == (1, 3) && collect(out.data) == [1.0 2.0 3.0]
         @test length(scn.binner.history) == 1
+
+        # Two motors bin scalars into a matrix, with a resolution per axis
+        scn = Context.Scan(; automatic=false, motor=karabo"x.pos", motor2=karabo"y.pos", resolution=0.1,
+                           resolution2=1.0)
+        @test Context.postprocessor_dependencies(scn) == [karabo"x.pos", karabo"y.pos"]
+        for (x, y, v) in [(0.0, 0.0, 1.0), (0.04, 0.5, 3.0), (0.0, 2.0, 5.0), (1.0, 0.0, 7.0)]
+            out = bin(scn, v, x, y)
+        end
+        @test Context.DD.name(Context.DD.dims(out.data)) == (Symbol("x.pos"), Symbol("y.pos"))
+        @test Context.DD.lookup(out.data, Symbol("x.pos")) ≈ [mean([0.0, 0.04, 0.0]), 1.0]
+        @test isequal(collect(out.data), [2.0 5.0; 7.0 NaN])
     end
 
     @testset "IndexSelection" begin
