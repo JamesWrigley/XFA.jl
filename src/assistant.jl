@@ -32,6 +32,7 @@ function start_assistant(client::ClientState, fonts)
                                 "{{context_path}}" => context_path, "{{context_dir}}" => client.remote_context_dir,
                                 "{{engine_dir}}" => client.remote_engine_dir)
         system_prompt_path = joinpath(agent_dir, "system_prompt.md")
+        policy_path = joinpath(agent_dir, "xfa_policy.ts")
         with_sftp(client) do sftp
             # Like /tmp, so every user can create their own directory in it
             if !ispath(shared_dir, sftp)
@@ -46,6 +47,9 @@ function start_assistant(client::ClientState, fonts)
             end
             open(system_prompt_path, sftp; write=true) do f
                 write(f, system_prompt)
+            end
+            open(policy_path, sftp; write=true) do f
+                write(f, read(joinpath(@__DIR__, "assistant_policy.ts")))
             end
 
             # An API key from settings.toml goes where pi keeps its logins,
@@ -69,10 +73,13 @@ function start_assistant(client::ClientState, fonts)
 
         # pi, xfa-mcp and the worker share one memory limit. bwrap shows them a
         # read-only root with $HOME hidden, except for the depots and info.paths, and lets them
-        # write only to the context file and the assistant directory.
+        # write only to the context file's directory and the assistant directory.
+        # It's the directory rather than the file because the GUI saves by
+        # renaming a new file over it, which a file bind wouldn't follow. The
+        # policy extension narrows pi's own file tools to the context file.
         env = ["HOME" => home, "PATH" => "/usr/bin:/bin", "LANG" => "C.UTF-8", "TERM" => "xterm-256color",
                "COLORTERM" => "truecolor", "TMPDIR" => tmp_dir, "JULIA_DEPOT_PATH" => depot_path,
-               "PI_OFFLINE" => "1"]
+               "PI_OFFLINE" => "1", "XFA_CONTEXT_PATH" => context_path]
         if !isnothing(info.http_proxy)
             # xfa-mcp reaches the webproxies directly
             no_proxy = join(["localhost"; [HTTP.URI(address).host for address in values(info.webproxies)]], ",")
@@ -82,10 +89,12 @@ function start_assistant(client::ClientState, fonts)
                 "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid",
                 "--die-with-parent", "--clearenv", "--tmpfs", home,
                 collect(Iterators.flatten(("--ro-bind-try", path, path) for path in [info.depots; info.paths]))...,
-                "--bind", dir, dir, "--bind", context_path, context_path, "--chdir", dirname(context_path),
+                "--bind", dir, dir, "--bind", dirname(context_path), dirname(context_path), "--chdir", dirname(context_path),
                 collect(Iterators.flatten(("--setenv", key, value) for (key, value) in env))...,
                 "--", info.pi, "--agent-dir", agent_dir, "--session-dir", sessions_dir, "--exclude-tools", "bash",
-                "--no-context-files", "--no-approve", "--system-prompt", system_prompt_path]
+                "--no-context-files", "--no-approve", "--system-prompt", system_prompt_path,
+                # Only MCP support and the policy: nothing pi discovers in its agent dir
+                "--no-extensions", "--extension", "builtin:mcp", "--extension", policy_path]
         cmd = join(Base.shell_escape.(args), " ")
         cols, rows = 100, 30
         process = open(cmd, session; pty=true, term="xterm-256color", cols, rows)

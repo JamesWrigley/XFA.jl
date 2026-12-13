@@ -41,8 +41,36 @@ end
 ```
 
 Scalars are plotted against train ID, 1D arrays as lines and 2D arrays as
-images. Postprocessors such as `Mean()`, `MovingAvg(n)` and `Histogram1D()` are
-attached inside a variable with `@postprocess Mean()`.
+images.
+
+Postprocessors are attached inside a variable with `@postprocess`, e.g.
+`@postprocess Mean()`. Each becomes a subvariable named `<variable>.<name>`, and
+its settings are parameters the user can change. `@postprocess "sub" Mean()`
+applies one to the subvariable `sub` instead. They are:
+- `Mean(; dims=())`, `Sum(; dims=())`: the NaN-ignoring mean or sum of each
+  train's data, over all dimensions or only `dims` (names `mean`, `sum`).
+- `MovingAvg(; nsamples=10, track_daq=true)`: the average of the last
+  `nsamples` trains, or over the whole DAQ run while one is running
+  (`moving_avg`).
+- `MovingHistory(; n_trains=10)`: the last `n_trains` values stacked along a
+  trailing `time` dimension (`history`).
+- `Histogram1D(; nbins=100, binedges=(0.0, 0.0), buffer_size=10,
+  normalize=false, windowed=false)`: a histogram of the values, with edges
+  fitted automatically unless `binedges` is set (`histogram`).
+- `Scan()`: bins the values by the position of the motor scanned with the
+  Karabacon scantool, or of two motors for a mesh scan (`scan`).
+
+To correlate two values, create a `Correlation` at the top level. It's a
+group rather than a postprocessor, named after the global, and plots a 2D
+histogram of `y` against `x` over the last `trains` trains, optionally with a
+linear fit. Unlike the correlation button in the GUI, it can correlate fast
+(pipeline) data, with `pulses` selecting which pulses to use. The user can
+change `x` and `y` from the GUI.
+
+```julia
+corr = Correlation(; x=karabo"SA2_XTD1_XGM/XGM/DOOCS:output[data.intensityTD]",
+                   y=karabo"MID_EXP_SAM/MOTOR/X.actualPosition")
+```
 
 ## Parameters
 
@@ -56,6 +84,20 @@ whose value is `p.value`.
     @parameter threshold = 100.0
     @parameter offset = Parameter(0)
     return count(>(threshold), image) + offset.value
+end
+```
+
+Regions of interest are parameters too: `RectROI()` for a rectangle on an
+image, and `LinearROI(; axis=:x)` for a range along one axis of a line plot or
+image. `@display` draws one on the variable's plot so the user can drag it, and
+calling it on an array returns the view it selects. They start unassigned
+(`isassigned(roi)` is false) until the user places them.
+
+```julia
+@Variable function roi_sum(image -> cam)
+    @parameter roi = RectROI()
+    @display roi
+    return isassigned(roi) ? sum(roi(image)) : nothing
 end
 ```
 

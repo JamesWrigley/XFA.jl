@@ -110,7 +110,7 @@ end
 
     @test startswith(text, "The context loaded successfully")
     @test read(context_path, String) == "@Variable foo -> karabo\"device.property\"\n"
-    # Written in place, which pi's sandbox relies on since it binds only the context file
+    # Written in place, keeping the inode
     @test stat(context_path).inode == inode
     rm(dir; recursive=true)
 end
