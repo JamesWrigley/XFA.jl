@@ -5,6 +5,7 @@ export AbstractMessage, Ping, Shutdown,
     GetDeviceSchema, DeviceSchema,
     GetDeviceProperty, DeviceProperty,
     GetPackageDirs, PackageDirs,
+    GetAssistantInfo, AssistantInfo,
     GetVariables, AvailableVariables,
     GetRoutingRules, SetRoutingRules, RoutingRules,
     GetRemapRules, RemapRules, GetContextInfo,
@@ -112,6 +113,8 @@ struct GetInputSources <: AbstractMessage end
 
 struct GetPackageDirs <: AbstractMessage end
 
+struct GetAssistantInfo <: AbstractMessage end
+
 struct GetVariables <: AbstractMessage end
 
 # Messages that the server can send
@@ -133,6 +136,21 @@ end
 struct PackageDirs <: AbstractMessage
     engine::String
     context::String
+end
+
+# What the GUI needs to run the assistant on the engine host. `pi` is nothing
+# if XfaMCP isn't installed in the engine's project. `paths` are what pi's
+# sandbox must show read-only besides the depots, since they may be under $HOME:
+# the Julia install, the project and the packages it may have dev'd.
+# `http_proxy` is the proxy pi needs to reach its provider, if any.
+struct AssistantInfo <: AbstractMessage
+    julia::String
+    project::String
+    pi::Union{String, Nothing}
+    depots::Vector{String}
+    paths::Vector{String}
+    webproxies::Dict{String, String}
+    http_proxy::Union{String, Nothing}
 end
 
 struct AvailableVariables <: AbstractMessage

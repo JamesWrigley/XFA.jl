@@ -1162,6 +1162,9 @@ function handle_msg(state, msg, replied_to::Union{PendingRequest, Nothing}=nothi
         client.remote_engine_dir = msg.engine
         client.remote_context_dir = msg.context
 
+    elseif msg isa AssistantInfo
+        client.assistant_info = msg
+
     elseif msg isa AvailableVariables
         if !(msg.variables isa ExceptionMessage)
             client.available_variables = msg.variables
@@ -1390,6 +1393,7 @@ function handle_server(state)
                 client.status = RemoteStatus_Connected
                 @guiasync check_context_path(client)
                 send(client, GetPackageDirs())
+                send(client, GetAssistantInfo())
                 get_input_sources(client)
                 get_available_variables(client)
                 get_devices(client)

@@ -27,6 +27,7 @@ using XfaContext: Parameter, OptionalDims, KaraboDevice, SourceInfo, Dependency,
     FieldType_Quantitative, FieldType_Nominal, FieldType_Ordinal,
     LookupKey_TrainId, LookupKey_Index, ModelFunction_Gaussian, ModelFunction_Linear,
     DamnitEntry, RunStatus
+include("terminal.jl")
 include("states.jl")
 include("imgui_helpers.jl")
 
@@ -36,6 +37,7 @@ include("plot_spec.jl")
 include("plotting.jl")
 
 using TOML: TOML
+using JSON: JSON
 using Sockets: Sockets
 using Random: randstring
 using CRC32c: crc32c
@@ -54,6 +56,7 @@ using XfaContext: Dependency, DependencyKind, DepKind_Variable, DepKind_Subvaria
 include("state_inspector.jl")
 include("client.jl")
 include("context_edit.jl")
+include("assistant.jl")
 include("variable_widgets.jl")
 
 import Revise
@@ -2183,6 +2186,12 @@ function draw_context_editor(client::ClientState)
                 end
             end
 
+            ig.SameLine()
+            if ig.Button("Assistant")
+                client.assistant.window_open = true
+                ig.SetWindowFocus("Assistant###assistant")
+            end
+
             if busy
                 ig.SameLine()
                 Spinner()
@@ -2462,6 +2471,7 @@ function draw_gui()
 
     draw_variable_logs(client)
     draw_context_editor(client)
+    draw_assistant(client)
 
     # Display tooling windows
     for (window_sym, window_func) in [(:show_imgui_demo,     ig.ShowDemoWindow),
@@ -2733,6 +2743,11 @@ function main(; test_engine=nothing, fps_limit=nothing, memory_log=false)
         # Fallback for glyphs missing from the base font (e.g. Greek/math symbols in names)
         ig.AddFontFromFileTTF(font_atlas, joinpath(font_dir, "JuliaMono-Regular.ttf"), font_size, font_config)
     end
+    # Regular, bold, italic and bold italic faces for the assistant's terminal
+    gui_state.terminal_fonts = [gui_state.mono_font;
+                                [ig.AddFontFromFileTTF(font_atlas, joinpath(font_dir, file), 16)
+                                 for file in ("JuliaMono-Bold.ttf", "JuliaMono-RegularItalic.ttf",
+                                              "JuliaMono-BoldItalic.ttf")]]
 
     # Setup ImPlot context
     implot_ctx = ImPlot.CreateContext()

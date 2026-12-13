@@ -41,6 +41,7 @@ using Base.CoreLogging: AbstractLogger, LogLevel, Debug, Info, Warn, @logmsg, gl
 using Base.ScopedValues: ScopedValue, @with
 using DataStructures: CircularBuffer
 using FileWatching: watch_file
+using Artifacts: Artifacts
 using LoggingExtras: TeeLogger
 include("gui_logger.jl")
 
@@ -523,6 +524,43 @@ function handle_message(msg::AbstractMessage, state::EngineState, id, request_id
     elseif msg isa GetPackageDirs
         Protocol.server_send(ws, PackageDirs(pkgdir(XfaEngine), pkgdir(Context)); reply_to)
 
+    elseif msg isa GetAssistantInfo
+        # XfaMCP isn't a dependency of the engine but it's installed in the same
+        # project. Find its pi artifact like XfaMCP.pi_path(), without loading it.
+        project = dirname(Base.active_project())
+        paths = [dirname(Sys.BINDIR), project, pkgdir(XfaEngine), pkgdir(Context)]
+        pkg = Base.identify_package("XfaMCP")
+        pi = if isnothing(pkg)
+            nothing
+        else
+            mcp_dir = dirname(dirname(Base.locate_package(pkg)))
+            push!(paths, mcp_dir)
+            artifacts_toml = joinpath(mcp_dir, "Artifacts.toml")
+            path = joinpath(Artifacts.artifact_path(Artifacts.artifact_hash("pi", artifacts_toml)), "pi", "pi")
+            if isfile(path)
+                path
+            else
+                nothing
+            end
+        end
+        # The other dev'd packages, which XfaMCP's worker loads too
+        manifest = Base.project_file_manifest_path(Base.active_project())
+        if !isnothing(manifest)
+            for (_, entries) in TOML.parsefile(manifest)["deps"]
+                for entry in entries
+                    if haskey(entry, "path")
+                        push!(paths, normpath(joinpath(project, entry["path"])))
+                    end
+                end
+            end
+        end
+        webproxies = Dict(topic => wp.address for (topic, wp) in state.webproxies)
+        # The online cluster only reaches the internet through a proxy
+        http_proxy = startswith(gethostname(), "exflonc") ? "http://exflproxy01:3128" : nothing
+        info = AssistantInfo(joinpath(Sys.BINDIR, "julia"), project, pi, Base.DEPOT_PATH, unique(paths), webproxies,
+                             http_proxy)
+        Protocol.server_send(ws, info; reply_to)
+
     elseif msg isa GetVariables
         try
             variables = Context.available_variables()
@@ -849,7 +887,7 @@ precompile(Context.get_sources, (KaraboInput,))
                 WebSockets.open("ws://localhost:$(state.websocket_port)"; proxy=nothing,
                                 maxframesize=Protocol.MAX_FRAME_SIZE) do ws
                     WebSockets.receive(ws)
-                    for msg in (GetPackageDirs(), GetInputSources(), GetVariables(), GetDevices(),
+                    for msg in (GetPackageDirs(), GetAssistantInfo(), GetInputSources(), GetVariables(), GetDevices(),
                                 GetRoutingRules(), GetRemapRules(), GetDamnitEnabled(), GetContextInfo())
                         Protocol.client_send(ws, msg)
                         Protocol.receive(ws)

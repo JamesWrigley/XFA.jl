@@ -718,6 +718,14 @@ end
     window_open::Bool = false
 end
 
+# pi running on the engine host in a terminal panel, see assistant.jl
+@kwdef mutable struct Assistant
+    window_open::Bool = false
+    starting::Bool = false
+    error::String = ""
+    view::Maybe{TerminalWidget.TermView} = nothing
+end
+
 mutable struct ContextEditor
     editor::TextEditor
     window_open::Bool
@@ -792,6 +800,8 @@ end
     remote_engine_dir::String = ""
     remote_context_dir::String = ""
     remote_working_dir::String = ""
+    assistant_info::Maybe{Protocol.AssistantInfo} = nothing
+    assistant::Assistant = Assistant()
 
     cmd_output::String = ""
     last_error::String = ""
@@ -954,6 +964,11 @@ function Base.close(client::ClientState)
         close(client.websocket)
     end
 
+    # Hangs up pi, before its SSH session goes away
+    if !isnothing(client.assistant.view)
+        close(client.assistant.view)
+    end
+
     # Kill the SSH connections
     if !isnothing(client.sftp)
         close(client.sftp)
@@ -993,6 +1008,7 @@ end
     # Baked drop-shadow for the Karabo source editor, built on first use.
     window_shadow::Maybe{WindowShadow} = nothing
     mono_font::Ptr{ig.lib.ImFont} = C_NULL
+    terminal_fonts::Vector{Ptr{ig.lib.ImFont}} = Ptr{ig.lib.ImFont}[]
     font_percent::Cint = Cint(100)
     time_axis::TimeAxis = TimeAxis_LocalTime
 
